@@ -157,22 +157,24 @@ struct ProfileSettingsView: View {
                 Section {
                     Toggle("Write ring data to Apple Health", isOn: Binding(
                         get: { health.enabled },
-                        set: { health.setEnabled($0, summary: SummaryCache.load()) }
+                        set: { health.setEnabled($0) }
                     ))
                     if !health.status.isEmpty {
                         Text(health.status).font(.footnote).foregroundStyle(Obs.ink2)
                     }
                     if health.enabled {
-                        Button("Remove Open Oura samples from Health") {
-                            health.removeExportedSamples()
+                        Button("Remove Ringfolio entries from Health") {
+                            Task { await health.removeExportedSamples() }
                         }
                         .foregroundStyle(Obs.bad)
                     }
                 } header: {
                     Text("Apple Health")
                 } footer: {
-                    Text("Exports workouts (and removes ones the ring no longer detects), sleep stages, heart rate, HRV, resting HR, steps, active calories, and distance. Data stays on this iPhone.")
+                    Text("Adds sleep, heart rate, breathing, blood oxygen, workouts, and estimated steps, distance and energy automatically. Skin temperature stays in Ringfolio because Health has no matching type apps can write. Nothing leaves this iPhone.")
                 }
+
+                BackupSection()
             }
             .scrollContentBackground(.hidden)
             .background(Obs.canvas.ignoresSafeArea())
@@ -190,6 +192,57 @@ struct ProfileSettingsView: View {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Passphrase-locked backup and restore, including the ring key.
+struct BackupSection: View {
+    @State private var passphrase = ""
+    @State private var working = false
+    @State private var message: String?
+    @State private var file: URL?
+    @State private var choosing = false
+
+    var body: some View {
+        Section {
+            SecureField("Backup passphrase", text: $passphrase).textContentType(.newPassword)
+            Button("Create backup") {
+                let secret = passphrase
+                perform { file = try await Task.detached { try Backup.export(passphrase: secret) }.value; return "Backup ready. Choose where to keep it." }
+            }
+            .disabled(working || passphrase.count < Backup.minimumPassphrase)
+            if let file { ShareLink("Save backup", item: file) }
+            Button("Restore from backup") { choosing = true }
+                .disabled(working || passphrase.count < Backup.minimumPassphrase)
+            if working { ProgressView() }
+            if let message { Text(message).font(.footnote).foregroundStyle(Obs.ink2) }
+        } header: {
+            Text("Backup")
+        } footer: {
+            Text("Use at least \(Backup.minimumPassphrase) characters and keep the passphrase safe: it can’t be recovered. The backup includes your ring key and health data. Deleting the app deletes everything not backed up.")
+        }
+        .fileImporter(isPresented: $choosing, allowedContentTypes: [.data]) { result in
+            guard case .success(let url) = result else { return }
+            let secret = passphrase
+            perform {
+                guard !RingSync.shared.busy else { throw Backup.Failure("Wait for the sync to finish, then try again.") }
+                await WorkGate.shared.acquire()
+                defer { Task { await WorkGate.shared.release() } }
+                return try await Task.detached {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    return try Backup.restore(Backup.open(Data(contentsOf: url), passphrase: secret))
+                }.value
+            }
+        }
+    }
+
+    private func perform(_ body: @escaping @MainActor () async throws -> String) {
+        working = true; message = nil
+        Task { @MainActor in
+            do { message = try await body() } catch { message = error.localizedDescription }
+            working = false
         }
     }
 }

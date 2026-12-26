@@ -16,7 +16,7 @@ const num = (v, d = "—") => (v == null || Number.isNaN(v) ? d : v);
 const icon = (name, cls = "") => `<span class="ic ${cls}" style="--i:url(/icons/${name}.svg)"></span>`;
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const cap = (s) => esc(s).replace(/^./, (c) => c.toUpperCase());
-const kfmt = (n) => (n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k" : String(Math.round(n)));
+const kfmt = (n) => (n == null ? "–" : n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k" : String(Math.round(n)));
 
 let CURRENT_PROFILE = null;
 let CURRENT_TZ = 0; // hours from UTC, as the summary reports it
@@ -1211,7 +1211,7 @@ function activitySection(d, ymd, axis, cursor) {
   const prof = (d.activity_profile || {})[ymd] || [];
   const strip = el("div", "stat-strip");
   strip.innerHTML =
-    statTile("Steps", ds ? Math.round(ds.steps || 0).toLocaleString() : "—") +
+    statTile("Steps", ds && ds.steps != null ? Math.round(ds.steps).toLocaleString() : "—") +
     statTile("Active energy", ds ? Math.round(ds.active_kcal || 0) + " kcal" : "—") +
     statTile("Total energy", ds ? Math.round(ds.total_kcal || 0) + " kcal" : "—") +
     (ds && ds.distance_m != null ? statTile("Distance", (ds.distance_m / 1000).toFixed(1) + " km") : "");

@@ -51,7 +51,7 @@ struct TodayCard: View {
                         ObsTag("activity", icon: "figure.walk")
                         Spacer()
                         if let st = s.activity_daily[day] {
-                            Text("\(Int(st.steps ?? 0)) steps").font(Obs.mono(11)).foregroundStyle(Obs.ink2)
+                            Text(st.steps.map { "\(Int($0)) steps" } ?? "steps –").font(Obs.mono(11)).foregroundStyle(Obs.ink2)
                             Text("· \(Int(st.active_kcal ?? 0)) kcal").font(Obs.mono(11)).foregroundStyle(Obs.ink2)
                         }
                         Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(Obs.trace)
@@ -185,6 +185,7 @@ struct SyncView: View {
     /// Validate the chosen file before it replaces anything: a truncated download or
     /// the wrong file entirely must not destroy a working database.
     private func restore(from result: Result<[URL], Error>) -> String {
+        guard !ring.busy else { return "Wait for the sync to finish, then try again." }
         guard case .success(let urls) = result, let picked = urls.first else { return "Restore cancelled." }
         let scoped = picked.startAccessingSecurityScopedResource()
         defer { if scoped { picked.stopAccessingSecurityScopedResource() } }
@@ -196,18 +197,10 @@ struct SyncView: View {
         } catch { return "Could not read that file: \(error.localizedDescription)" }
 
         do {
-            let verdict = try databaseIntegrity(dbPath: staging.path)
-            guard verdict.lowercased().contains("ok") else {
-                return "That file is not a healthy database (\(verdict)). Nothing changed."
-            }
-        } catch { return "That file is not an Open Oura backup. Nothing changed." }
-
-        do {
-            try DB.resetWritableStore()
-            try FileManager.default.copyItem(at: staging, to: DB.url)
-            try? FileManager.default.removeItem(at: staging)
-        } catch { return "Restore failed midway: \(error.localizedDescription)" }
-        return "Restored. The next sync continues from where the backup left off."
+            defer { try? FileManager.default.removeItem(at: staging) }
+            try Backup.install(staging)
+            return "Restored. The next sync continues from where the backup left off."
+        } catch { return error.localizedDescription }
     }
 
     private var validKey: Bool {
@@ -810,12 +803,13 @@ struct RootView: View {
     @State private var showSync = false
     @State private var showProfile = false
     @State private var showSleepDebt = false
+    @State private var showWorkouts = false
     @State private var vital: VitalKind?
     @State private var loadGeneration = 0
     @State private var isRefreshingSummary = false
     @State private var automaticSyncRequested = false
     @State private var reloadPending = false
-    @StateObject private var ring = RingSync()
+    @ObservedObject private var ring = RingSync.shared
     @StateObject private var modelProgress = ModelProgress()
     private func f(_ v: Double?, _ fallback: String = "–") -> String {
         v.map { "\(Int($0))" } ?? fallback
@@ -860,6 +854,9 @@ struct RootView: View {
             SyncView(ring: ring, onSynced: refreshAfterSync, onReset: resetAndReload)
         }
         .sheet(isPresented: $showProfile) { ProfileSettingsView(profile: s?.profile, onSaved: refreshDerivedData) }
+        .sheet(isPresented: $showWorkouts) {
+            WorkoutsView(workouts: s?.detected ?? []) { load(force: true, clearCurrent: false) }
+        }
         .sheet(isPresented: $showSleepDebt) { if let debt = s?.sleepDebt { SleepDebtDetail(debt: debt) } }
         .sheet(item: $vital) { kind in if let s { VitalTrendView(s: s, kind: kind) } }
         #if TORCH
@@ -960,7 +957,7 @@ struct RootView: View {
         if canPublish && result.error == nil {
             s = result.summary
             SummaryCache.save(result.summary)
-            HealthExport.shared.push(result.summary)
+            Task { await HealthExport.shared.export() }
         }
         if generation == loadGeneration {
             isRefreshingSummary = false
@@ -1026,7 +1023,7 @@ struct RootView: View {
                     if full.error == nil {
                         s = full
                         SummaryCache.save(full)
-                        HealthExport.shared.push(full)
+                        Task { await HealthExport.shared.export() }
                     } else if s == nil { s = full }
                     modelProgress.report(generation, full.error == nil ? nil : "Couldn’t refresh data.")
                 } else { modelProgress.report(generation, "Analysis paused") }
@@ -1065,6 +1062,20 @@ struct RootView: View {
                         if let d = s.digest {
                             Text(d).font(Obs.prose(16, .regular)).foregroundStyle(Obs.ink)
                                 .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        if let scores = s.scores { ScoresCard(scores: scores) }
+                        if !s.detected.isEmpty {
+                            let waiting = s.detected.filter(\.needsReview).count
+                            Button { showWorkouts = true } label: {
+                                LabeledContent {
+                                    Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(Obs.muted)
+                                } label: {
+                                    Label(waiting > 0 ? "\(waiting) workout\(waiting == 1 ? "" : "s") to review" : "Workouts",
+                                          systemImage: "figure.run").font(.subheadline.weight(.medium))
+                                }
+                            }
+                            .foregroundStyle(Obs.ink)
                         }
 
                         // today — last night's sleep + that day's activity as one unit, the

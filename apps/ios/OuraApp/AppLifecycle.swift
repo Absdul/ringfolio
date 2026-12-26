@@ -6,10 +6,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return true }
+        Backup.beforeUpgrade()
         BackgroundRefresh.register()
         BackgroundRefresh.schedule()
         PersistenceProbe.runAtLaunch()
         BluetoothProbe.shared.resumeAtLaunch()
+        BackgroundSync.shared.startIfPaired()
         return true
     }
 }
@@ -22,7 +24,7 @@ enum BackgroundRefresh {
 
     static func register() {
         for id in [refreshID, processingID] {
-            BGTaskScheduler.shared.register(forTaskWithIdentifier: id, using: .main) { task in handle(task) }
+            BGTaskScheduler.shared.register(forTaskWithIdentifier: id, using: .main) { task in MainActor.assumeIsolated { handle(task) } }
         }
     }
 
@@ -38,11 +40,24 @@ enum BackgroundRefresh {
         }
     }
 
-    private static func handle(_ task: BGTask) {
+    @MainActor private static func handle(_ task: BGTask) {
         schedule()
         ProbeLog.shared.event("background \(task.identifier == refreshID ? "refresh" : "processing") ran",
                               locked: !UIApplication.shared.isProtectedDataAvailable)
         ProbeLog.shared.set("42-refresh", "iOS background refresh", .pass, "iOS has woken the app on its own schedule.")
-        task.setTaskCompleted(success: true)
+        guard Keychain.loadKey() != nil else { return task.setTaskCompleted(success: true) }
+        // iOS allows exactly one completion call, whichever of the two paths gets there.
+        var finished = false
+        let work = Task { @MainActor in
+            let ok = await BackgroundSync.shared.run("scheduled")
+            if !finished { finished = true; task.setTaskCompleted(success: ok) }
+        }
+        task.expirationHandler = {
+            Task { @MainActor in
+                RingSync.shared.pause()
+                work.cancel()
+                if !finished { finished = true; task.setTaskCompleted(success: false) }
+            }
+        }
     }
 }

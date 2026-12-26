@@ -40,6 +40,10 @@ final class AnalysisRun: @unchecked Sendable {
 @MainActor
 final class WorkCoordinator {
     static let shared = WorkCoordinator()
+    /// Syncing works in the background and while locked, but not before the first unlock
+    /// after a restart, when the key and database are still sealed.
+    var canSync: Bool { UIApplication.shared.isProtectedDataAvailable || Keychain.loadKey() != nil }
+    /// Heavy analysis and anything interactive stays in the foreground.
     var available: Bool { UIApplication.shared.applicationState == .active && UIApplication.shared.isProtectedDataAvailable }
     private var analysis: AnalysisRun?
     private var observers: [NSObjectProtocol] = []

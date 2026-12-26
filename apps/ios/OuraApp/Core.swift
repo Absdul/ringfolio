@@ -44,6 +44,9 @@ enum SummaryCache {
         }
     }
 
+    /// Last known ring battery, for spacing out background syncs.
+    static var battery: Int? { load()?.device?.battery_pct }
+
     static func clear() {
         queue.sync { try? FileManager.default.removeItem(at: url) }
     }
@@ -63,7 +66,11 @@ enum Core {
         let tzOffset = Int64((Double(secs) / 3600).rounded())
         let json = summaryJson(dbPath: path, tzOffset: tzOffset)
         guard let data = json.data(using: .utf8) else { return Summary(error: "decode failed") }
-        do { return try JSONDecoder().decode(Summary.self, from: data) }
+        do {
+            var summary = try JSONDecoder().decode(Summary.self, from: data)
+            summary.workouts = summary.detected.filter { $0.status == "saved" || $0.status == "confirmed" }.map(\.session)
+            return summary
+        }
         catch {
             dlog("core", "summary decode failed: \(error) json=\(json.prefix(300))")
             return Summary(error: "decode failed")

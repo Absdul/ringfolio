@@ -131,7 +131,9 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
     /// The default budget mirrors the desktop client, which allows 25 s of scanning
     /// plus 30 s for connect + discovery: a worn ring advertises in low-power mode
     /// only intermittently, so 20 s of scan alone was routinely not enough.
-    func connect(timeout: TimeInterval = 50) async throws {
+    /// `direct` skips scanning and connects to the remembered ring. It is the only way in the
+    /// background, where iOS returns nothing for a scan like this one.
+    func connect(timeout: TimeInterval = 50, direct: Bool = false) async throws {
         try Task.checkCancellation()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
@@ -139,6 +141,7 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
                     guard !closed else { c.resume(throwing: BLEError.disconnected); return }
                     guard connectCont == nil, writeChar == nil else { c.resume(throwing: BLEError.busy); return }
                     connectCont = c
+                    self.direct = direct
                     stage = "initializing Bluetooth"
                     notifications = AsyncStream(bufferingPolicy: .bufferingOldest(256)) { self.notifyContinuation = $0 }
                     let work = DispatchWorkItem { [weak self] in
@@ -152,7 +155,7 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
                     }
                     connectTimeout = work
                     bleQueue.asyncAfter(deadline: .now() + timeout, execute: work)
-                    if central.state == .poweredOn { startScan() }
+                    if central.state == .poweredOn { begin() }
                     else if [.poweredOff, .unauthorized, .unsupported].contains(central.state) {
                         finishConnect(.failure(BLEError.poweredOff))
                     }
@@ -171,6 +174,19 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         case .unknown: return "unknown (still initializing)"
         @unknown default: return "state \(state.rawValue)"
         }
+    }
+
+    private var direct = false
+    private func begin() {
+        guard direct else { return startScan() }
+        guard let id = preferredPeripheralID,
+              let known = central.retrievePeripherals(withIdentifiers: [id]).first else {
+            return finishConnect(.failure(BLEError.notFound))
+        }
+        lock.lock(); stage = "reconnecting to the known ring"; lock.unlock()
+        peripheral = known
+        known.delegate = self
+        central.connect(known, options: nil)
     }
 
     private func startScan() {
@@ -236,7 +252,7 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         switch central.state {
         case .poweredOn:
             poweredOn = true
-            if connectCont != nil { startScan() }
+            if connectCont != nil { begin() }
         case .poweredOff, .unauthorized, .unsupported:
             finishConnect(.failure(BLEError.poweredOff))
             closeOnQueue()
@@ -455,7 +471,8 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
             historyFrames = 0
             historyBytes = 0
         }
-        dlog("recv", "\(v.count)B [\(characteristic.uuid.uuidString.prefix(8).lowercased())] \(v.hexString)")
+        // Replies can hold live heart rate or battery values, so log their size, not contents.
+        dlog("recv", "\(v.count)B [\(characteristic.uuid.uuidString.prefix(8).lowercased())]")
         deliver(v)
     }
 

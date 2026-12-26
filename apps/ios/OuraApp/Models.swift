@@ -310,6 +310,8 @@ struct Summary: Codable {
     /// judged against your own baseline. Used when the torch model is not present.
     var symptoms: IllnessResult?
     var workouts: [WorkoutSession] = []   // on-device only (not in the JSON)
+    var detected: [DetectedWorkout] = []  // the core's `workouts`, with decisions applied
+    var scores: DailyScores?
     var modelErrors: [String] = []        // on-device model failures (not in the JSON)
     var error: String?
     // `workouts`/`modelErrors` are filled on-device (not in the FFI JSON), so keep them
@@ -317,7 +319,8 @@ struct Summary: Codable {
     enum CodingKeys: String, CodingKey {
         case analysis_digest, analysis_version
         case digest, device, nights, clock, vitals, activity_profile, activity_daily, profile, cardio, fitness, error
-        case symptoms
+        case symptoms, scores
+        case detected = "workouts"
         case sleepDebt = "sleep_debt"
     }
     init() {}
@@ -330,6 +333,8 @@ struct Summary: Codable {
         analysis_digest = try? c.decodeIfPresent(String.self, forKey: .analysis_digest)
         analysis_version = try? c.decodeIfPresent(Int.self, forKey: .analysis_version)
         digest = try? c.decodeIfPresent(String.self, forKey: .digest)
+        detected = (try? c.decodeIfPresent([DetectedWorkout].self, forKey: .detected)) ?? []
+        scores = try? c.decodeIfPresent(DailyScores.self, forKey: .scores)
         device = try? c.decodeIfPresent(Device.self, forKey: .device)
         nights = (try? c.decodeIfPresent([NightRow].self, forKey: .nights)) ?? []
         clock = try? c.decodeIfPresent(ClockDiag.self, forKey: .clock)

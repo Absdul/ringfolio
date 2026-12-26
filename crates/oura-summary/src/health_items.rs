@@ -55,7 +55,17 @@ pub fn build(c: &Context, since: i64) -> Value {
         .filter_map(|n| Some((n["start_unix"].as_i64()? / 60, n["end_unix"].as_i64()? / 60)))
         .collect();
 
-    minutes(c, since, &asleep, &mut items);
+    // A workout carries its own energy, so those minutes leave the 15-minute blocks:
+    // Health adds up everything one app writes.
+    let settled: Vec<(i64, i64)> = c.summary["workouts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|w| matches!(w["status"].as_str(), Some("saved" | "confirmed")))
+        .filter_map(|w| Some((w["start_unix"].as_i64()? / 60, w["end_unix"].as_i64()? / 60)))
+        .collect();
+
+    minutes(c, since, &asleep, &settled, &mut items);
     overnight_averages(c, since, &mut items);
 
     for n in &nights {
@@ -121,7 +131,7 @@ pub fn build(c: &Context, since: i64) -> Value {
 }
 
 /// Per-minute heart rate, the daily resting rate, and 15-minute activity blocks.
-fn minutes(c: &Context, since: i64, asleep: &[(i64, i64)], items: &mut Vec<Value>) {
+fn minutes(c: &Context, since: i64, asleep: &[(i64, i64)], settled: &[(i64, i64)], items: &mut Vec<Value>) {
     let from = since.div_euclid(60).div_euclid(BLOCK) * BLOCK;
     let Some((&last, _)) = c.timeline.iter().next_back() else {
         return;
@@ -162,10 +172,12 @@ fn minutes(c: &Context, since: i64, asleep: &[(i64, i64)], items: &mut Vec<Value
     let mut block = from;
     while block + BLOCK <= last + 1 {
         let (mut active, mut steps, mut run, mut worn) = (0.0, 0.0, 0.0, 0);
-        for (_, x) in c.timeline.range(block..block + BLOCK) {
+        for (m, x) in c.timeline.range(block..block + BLOCK) {
             let Some(met) = x.met else { continue };
             worn += 1;
-            active += (met - 1.0).max(0.0) * c.weight_kg / 60.0;
+            if !settled.iter().any(|(s, e)| (*s..*e).contains(m)) {
+                active += (met - 1.0).max(0.0) * c.weight_kg / 60.0;
+            }
             let s = estimated_steps(x).unwrap_or(0.0);
             if met >= 7.0 {
                 run += s;
@@ -334,6 +346,19 @@ mod tests {
         let ids: Vec<&str> = of(&v, "workout").iter().map(|i| i["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["workout.a", "workout.d"]);
         assert_eq!(v["remove"], json!(["workout.c"]));
+    }
+
+    #[test]
+    fn workout_energy_is_not_counted_twice() {
+        let m0 = T0 / 60;
+        let mut t = Timeline::new();
+        for m in 0..30 {
+            t.insert(m0 + m, Minute { met: Some(5.0), ..Default::default() });
+        }
+        let w = json!({ "id": "a", "status": "saved", "kind": "cycling", "start_unix": T0, "end_unix": T0 + 900, "active_kcal": 60.0 });
+        let v = run(&t, &[], &json!({ "workouts": [w] }), T0);
+        let blocks: f64 = of(&v, "active_energy").iter().map(|i| i["value"].as_f64().unwrap()).sum();
+        assert_eq!(blocks + of(&v, "workout")[0]["value"].as_f64().unwrap(), 120.0);
     }
 
     #[test]

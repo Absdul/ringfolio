@@ -79,12 +79,12 @@ final class RingDiag: ObservableObject, @unchecked Sendable {
         let os = ProcessInfo.processInfo.operatingSystemVersionString
         let v = Bundle.main.infoDictionary
         let app = "\(v?["CFBundleShortVersionString"] ?? "?") (\(v?["CFBundleVersion"] ?? "?"))"
-        return "Open Oura \(app); iOS \(os); \(Date())\(droppedNote)\n\(body)"
+        return "Ringfolio \(app); iOS \(os); \(Date())\(droppedNote)\n\(body)"
     }
 
     func summary() -> String {
         lock.lock(); defer { lock.unlock() }
-        return "Open Oura diagnostics · session=\(DiagStore.shared.sessionID)\n"
+        return "Ringfolio diagnostics · session=\(DiagStore.shared.sessionID)\n"
             + lines.suffix(80).joined(separator: "\n")
     }
 
@@ -363,18 +363,43 @@ final class RingSync: ObservableObject {
         UserDefaults.standard.removeObject(forKey: Self.syncIncompleteKey)
     }
 
-    init() {
-        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.protectedDataWillBecomeUnavailableNotification] {
-            lifecycleObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self, self.busy else { return }
-                    WorkCoordinator.shared.beginCleanup()
-                    self.pause()
-                }
-            })
-        }
+    static let shared = RingSync()
+
+    private init() {
+        // Leaving the app does not stop a sync: Bluetooth keeps the app running, and every
+        // batch is saved as it arrives. iOS says when time is up.
+        lifecycleObservers.append(NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.busy else { return }
+                self.extendInBackground()
+            }
+        })
         let timestamp = UserDefaults.standard.double(forKey: Self.lastSuccessfulSyncKey)
         lastSuccessfulSyncAt = timestamp > 0 ? Date(timeIntervalSince1970: timestamp) : nil
+    }
+
+    private var extraTime: UIBackgroundTaskIdentifier = .invalid
+    private func extendInBackground() {
+        guard extraTime == .invalid else { return }
+        extraTime = UIApplication.shared.beginBackgroundTask(withName: "finish-ring-sync") {
+            Task { @MainActor in self.pause(); self.endExtraTime() }
+        }
+    }
+    private func endExtraTime() {
+        guard extraTime != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(extraTime)
+        extraTime = .invalid
+    }
+
+    static var savedPeripheralID: UUID? {
+        UserDefaults.standard.string(forKey: preferredPeripheralKey).flatMap(UUID.init(uuidString:))
+    }
+
+    /// One quiet attempt at the known ring; no scanning and no prompts.
+    func syncInBackground() async -> SyncReport? {
+        guard !busy, let key = Keychain.loadKey() else { return nil }
+        return await run(keyHex: key, maxAttempts: 1, source: "background", direct: true)
     }
 
     var wasRecentlySynced: Bool {
@@ -387,7 +412,7 @@ final class RingSync: ObservableObject {
     /// data is sitting half-transferred on the ring, so resume eagerly with the
     /// retry loop instead of silently giving up.
     func syncAutomaticallyIfNeeded(now: Date = Date()) async -> SyncReport? {
-        guard WorkCoordinator.shared.available, !busy, let key = Keychain.loadKey() else { return nil }
+        guard WorkCoordinator.shared.canSync, !busy, let key = Keychain.loadKey() else { return nil }
         let resuming = hasIncompleteSync
         if !resuming,
            let successful = lastSuccessfulSyncAt,
@@ -625,7 +650,7 @@ final class RingSync: ObservableObject {
     }
 
     @discardableResult
-    func run(keyHex: String, maxAttempts: Int = 6, source: String = "manual") async -> SyncReport? {
+    func run(keyHex: String, maxAttempts: Int = 6, source: String = "manual", direct: Bool = false) async -> SyncReport? {
         guard !busy else { return nil }
         connectionIssue = nil
         lastReport = nil   // clear any prior success so a failed retry isn't read as one
@@ -640,19 +665,20 @@ final class RingSync: ObservableObject {
             status = "key must be 32 hex characters"
             return nil
         }
-        guard WorkCoordinator.shared.available else { status = "Sync paused. Open the app to resume."; return nil }
+        guard WorkCoordinator.shared.canSync else { status = "Sync paused. Open the app to resume."; return nil }
         busy = true
         paused = false
         WorkCoordinator.shared.invalidateAnalysis()
         await WorkGate.shared.acquire()
         defer { Task { await WorkGate.shared.release() }; WorkCoordinator.shared.endCleanup() }
-        guard !paused, WorkCoordinator.shared.available else { busy = false; return nil }
+        guard !paused, WorkCoordinator.shared.canSync else { busy = false; return nil }
         markedIncompleteThisRun = false
         // A multi-hour first sync must not die because the screen locked; SyncView
         // refreshes this when the app becomes active again.
         IdleTimerLock.acquire("ring-sync")
         defer {
             busy = false
+            endExtraTime()
             IdleTimerLock.release("ring-sync")
             pump?.cancel()
             pump = nil
@@ -672,7 +698,7 @@ final class RingSync: ObservableObject {
         var attempt = 1
         var totalBudget = max(1, maxAttempts)
         while attempt <= totalBudget {
-            if paused || Task.isCancelled || !WorkCoordinator.shared.available { status = "Sync paused. Return to the app to resume."; return nil }
+            if paused || Task.isCancelled || !WorkCoordinator.shared.canSync { status = "Sync paused. Return to the app to resume."; return nil }
             attemptID = UUID().uuidString
             dlog("sync", "attempt=\(attempt) id=\(attemptID) run=\(runID)")
             if attempt > 1 {
@@ -682,7 +708,7 @@ final class RingSync: ObservableObject {
                     status = "Connection lost. Retrying (\(attempt) of \(totalBudget))…"
                 }
                 do { try await Task.sleep(nanoseconds: delayNs) } catch { return nil }
-                guard !paused, WorkCoordinator.shared.available else { return nil }
+                guard !paused, WorkCoordinator.shared.canSync else { return nil }
             }
 
             if excludedPeripherals.isEmpty {
@@ -696,7 +722,7 @@ final class RingSync: ObservableObject {
                                  excludedPeripheralIDs: excludedPeripherals)
             transport = t
             do {
-                try await t.connect()
+                try await t.connect(timeout: direct ? 20 : 50, direct: direct)
             } catch {
                 if paused { status = "Sync paused. Return to the app to resume."; return nil }
                 dlog("sync", "BLE connect FAILED: \(error)")
@@ -763,6 +789,7 @@ final class RingSync: ObservableObject {
                 UserDefaults.standard.set(completedAt.timeIntervalSince1970,
                                           forKey: Self.lastSuccessfulSyncKey)
                 clearIncompleteSync()
+                BackgroundSync.shared.startIfPaired()   // first sync after pairing
                 dlog("sync", "OK run=\(runID) inserted=\(report.inserted) events=\(report.eventsSynced) cursor=\(report.nextCursor)")
                 status = "Sync complete."
                 return report

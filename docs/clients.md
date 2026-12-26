@@ -138,6 +138,22 @@ which is why Oura's own app has no per-night HRV trend either.
 
 ## Known gaps
 
+### iOS-only in this fork (Ringfolio)
+
+Ringfolio is developed for iPhone. The shared core computes these for every client, but only
+the iOS app shows or uses them:
+
+- `workouts` (detected, with lasting ids and the wearer's decisions) and `scores` (readiness,
+  activity, stress, resilience), plus the review and editing screens.
+- Background sync through CoreBluetooth restoration, the Capability check screen, and the
+  passphrase-locked backup.
+- Apple Health export built on `health_items_json` with sync identifiers and versions. Android
+  keeps its own exporter.
+- `RingSession.status`, `set_features` and `live_heart_rate`. Exposed, not yet on any screen.
+
+`activity_daily.*.steps` and `distance_m` are now null when the ring recorded no gait, on
+every client. Effort alone used to be turned into steps.
+
 ### Web-only, not on the native clients
 
 - **Advanced & debugging**: on-ring feature toggles (`/api/feature`) and the per-type

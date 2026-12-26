@@ -1,3 +1,14 @@
+# Ringfolio
+
+An iPhone app for the Oura Ring with no account, subscription or cloud. It is a fork of
+[Open Health](https://github.com/Th0rgal/open_health) (MIT), adding automatic workouts,
+Apple Health export and background sync. Not affiliated with Oura, and not a medical device.
+
+Progress and test results: [docs/acceptance.md](docs/acceptance.md). Builds come from the
+"Build IPA" workflow. Never commit ring databases, keys or exports.
+
+---
+
 # Open Health
 
 Your health data, on your own devices.
