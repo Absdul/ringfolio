@@ -53,3 +53,12 @@ nssa_cache.json
 __pycache__/
 apps/ios/OuraApp/project-model-validation.yml
 tools/oura_tokens.txt
+
+# Ringfolio: never commit builds, backups or signing files
+*.ipa
+*.ringfolio-backup
+*.p8
+*.p12
+*.mobileprovision
+*.db-wal
+*.db-shm

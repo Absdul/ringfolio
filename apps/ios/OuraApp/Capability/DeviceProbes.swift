@@ -1,0 +1,201 @@
+import CoreBluetooth
+import CoreMotion
+import Foundation
+import UIKit
+
+/// Locks are the normal state for a background sync. After the test is armed and the phone
+/// is locked, this tries the key, the database and Apple Health for as long as iOS allows.
+@MainActor
+final class LockedProbe {
+    static let shared = LockedProbe()
+    private static let pendingKey = "capability.locked.pending"
+    private var task: UIBackgroundTaskIdentifier = .invalid
+    private let id = "30-locked", title = "Works while locked"
+
+    func arm() {
+        guard task == .invalid else { return }
+        ProbeLog.shared.set(id, title, .waiting, "Lock the phone now and wait 40 seconds, then unlock and reopen.")
+        task = UIApplication.shared.beginBackgroundTask(withName: "locked-probe") { [weak self] in
+            Task { @MainActor in self?.finish("iOS ended the background time before the phone was fully locked. Lock sooner and try again.", .fail) }
+        }
+        Task {
+            // Protected files close about ten seconds after locking; only a write after that counts.
+            for _ in 0..<50 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard task != .invalid else { return }
+                if !UIApplication.shared.isProtectedDataAvailable { await attempt(); return }
+            }
+            finish("The phone never reported being locked. It needs a passcode; try again.", .fail)
+        }
+    }
+
+    private func attempt() async {
+        let key = PersistenceProbe.readKeychain() != nil
+        let database = PersistenceProbe.writeDatabase("locked", "\(Date().timeIntervalSince1970)")
+        let health = await HealthProbe().saveLocked()
+        ProbeLog.shared.event("locked test: key=\(key) database=\(database) health=\(health ?? "saved")", locked: true)
+        if health == nil { UserDefaults.standard.set(true, forKey: Self.pendingKey) }
+        let ok = key && database && health == nil
+        finish("Key \(key ? "readable" : "NOT readable"), database \(database ? "writable" : "NOT writable"), Health \(health ?? "accepted the entry")."
+               + (ok ? " Confirming after unlock." : ""), ok ? .waiting : .fail)
+    }
+
+    /// HealthKit queues locked writes, so success is only known once it can be read back.
+    func confirmIfNeeded() async {
+        guard UserDefaults.standard.bool(forKey: Self.pendingKey), UIApplication.shared.isProtectedDataAvailable else { return }
+        UserDefaults.standard.removeObject(forKey: Self.pendingKey)
+        let ok = await HealthProbe().confirmAndRemoveLocked()
+        ProbeLog.shared.set(id, title, ok ? .pass : .fail,
+                            ok ? "Key, database and Apple Health all worked while locked."
+                               : "The entry written while locked did not appear in Health.")
+    }
+
+    private func finish(_ detail: String, _ state: ProbeResult.State) {
+        guard task != .invalid else { return }
+        ProbeLog.shared.set(id, title, state, detail)
+        UIApplication.shared.endBackgroundTask(task)
+        task = .invalid
+    }
+}
+
+/// Looks for the ring and tests whether iOS wakes this app when the ring reconnects.
+/// Sends nothing: no pairing, no key, no commands, no characteristic reads.
+final class BluetoothProbe: NSObject, CBCentralManagerDelegate {
+    static let shared = BluetoothProbe()
+    private static let restoreID = "io.github.ringfolio.probe"
+    private static let peripheralKey = "capability.ble.peripheral"
+    private static let armedKey = "capability.ble.wake"
+    private var central: CBCentralManager?
+    private var target: CBPeripheral?
+    private var wantsScan = false
+    private var connectedAt: Date?
+    private var armed: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.armedKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.armedKey) }
+    }
+
+    /// Called at every launch: restoration only works if the same central is recreated then.
+    func resumeAtLaunch() { if armed { start() } }
+
+    private func start() {
+        if central == nil {
+            central = CBCentralManager(delegate: self, queue: .main,
+                                       options: [CBCentralManagerOptionRestoreIdentifierKey: Self.restoreID])
+        } else { act() }
+    }
+
+    func scan() {
+        wantsScan = true
+        ProbeLog.shared.set("40-ble", "Finds your ring", .waiting, "Looking… keep the ring close, ideally on its charger.")
+        start()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            guard let self, self.wantsScan else { return }
+            self.wantsScan = false
+            self.central?.stopScan()
+            ProbeLog.shared.set("40-ble", "Finds your ring", .fail,
+                                "Not seen in 30 seconds. Put the ring on its charger beside the phone and try again.")
+        }
+    }
+
+    func armWake() {
+        guard UserDefaults.standard.string(forKey: Self.peripheralKey) != nil else {
+            return ProbeLog.shared.set("41-wake", "Wakes for your ring", .fail, "Find the ring first.")
+        }
+        armed = true
+        ProbeLog.shared.set("41-wake", "Wakes for your ring", .waiting,
+                            "Leave the app without swiping it away. Move the ring out of range for a few minutes, then bring it back.")
+        start()
+    }
+
+    func disarm() {
+        armed = false
+        if let target { central?.cancelPeripheralConnection(target) }
+        target = nil
+    }
+
+    private func act() {
+        guard let central, central.state == .poweredOn else { return }
+        if wantsScan {
+            // The Oura app may already hold the link, in which case the ring does not advertise.
+            if let held = central.retrieveConnectedPeripherals(withServices: [RingUUID.service]).first {
+                return found(held, "Already connected to this iPhone (by the Oura app).")
+            }
+            central.scanForPeripherals(withServices: [RingUUID.service], options: nil)
+        }
+        if armed, target == nil,
+           let id = UserDefaults.standard.string(forKey: Self.peripheralKey).flatMap(UUID.init(uuidString:)),
+           let known = central.retrievePeripherals(withIdentifiers: [id]).first {
+            target = known
+            central.connect(known, options: nil)
+        }
+    }
+
+    private func found(_ p: CBPeripheral, _ detail: String) {
+        wantsScan = false
+        central?.stopScan()
+        UserDefaults.standard.set(p.identifier.uuidString, forKey: Self.peripheralKey)
+        ProbeLog.shared.set("40-ble", "Finds your ring", .pass, detail)
+    }
+
+    private func note(_ text: String) {
+        ProbeLog.shared.event(text, locked: !UIApplication.shared.isProtectedDataAvailable)
+    }
+
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        target = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral])?.first
+        note("iOS relaunched the app for Bluetooth")
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        switch central.state {
+        case .poweredOn:
+            if armed, let target, target.state != .connected { central.connect(target, options: nil) }
+            act()
+        case .unauthorized:
+            ProbeLog.shared.set("40-ble", "Finds your ring", .fail, "Bluetooth permission is off for this app.")
+        case .poweredOff:
+            ProbeLog.shared.set("40-ble", "Finds your ring", .fail, "Bluetooth is off.")
+        default: break
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral,
+                        advertisementData: [String: Any], rssi: NSNumber) {
+        guard wantsScan else { return }
+        found(p, "Seen nearby, signal \(rssi) dBm.")
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
+        let state = UIApplication.shared.applicationState
+        connectedAt = Date()
+        note("ring connected, app \(state == .active ? "open" : "in background")")
+        if state != .active {
+            ProbeLog.shared.set("41-wake", "Wakes for your ring", .pass, "iOS ran the app in the background when the ring connected.")
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        note("ring disconnected")
+        // The request stays pending until the ring returns; iOS keeps it across suspension.
+        if armed { central.connect(p, options: nil) }
+    }
+}
+
+/// Optional phone motion history.
+enum MotionProbe {
+    private static let manager = CMMotionActivityManager()
+    static func run() {
+        let log = ProbeLog.shared
+        guard CMMotionActivityManager.isActivityAvailable() else {
+            return log.set("50-motion", "iPhone motion history (optional)", .info, "Not available on this iPhone.")
+        }
+        manager.queryActivityStarting(from: Date().addingTimeInterval(-7 * 86_400), to: Date(), to: .main) { list, error in
+            if let list, !list.isEmpty {
+                log.set("50-motion", "iPhone motion history (optional)", .pass, "Readable, \(list.count) entries from the past week.")
+            } else {
+                log.set("50-motion", "iPhone motion history (optional)", .info,
+                        error == nil ? "No history yet." : "Not allowed or empty. Workouts will use ring data only.")
+            }
+        }
+    }
+}

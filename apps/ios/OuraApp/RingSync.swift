@@ -239,24 +239,28 @@ enum DB {
 /// The ring auth key (exported from the desktop client) kept in the Keychain.
 enum Keychain {
     private static let account = "ring-auth-key"
-    static func saveKey(_ hex: String) {
-        let data = Data(hex.utf8)
-        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                    kSecAttrAccount as String: account]
-        SecItemDelete(base as CFDictionary)
-        var add = base
-        add[kSecValueData as String] = data
-        SecItemAdd(add as CFDictionary, nil)
+    private static var base: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: account]
     }
-    static func clearKey() {
-        SecItemDelete([kSecClass as String: kSecClassGenericPassword,
-                       kSecAttrAccount as String: account] as CFDictionary)
+    /// Readable while the phone is locked (after the first unlock since boot), because a
+    /// background sync has to authenticate with the ring. It never leaves this device.
+    /// Updates in place: deleting first could lose the only copy if the add then failed.
+    @discardableResult
+    static func saveKey(_ hex: String) -> Bool {
+        let values: [String: Any] = [
+            kSecValueData as String: Data(hex.utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updated = SecItemUpdate(base as CFDictionary, values as CFDictionary)
+        if updated == errSecSuccess { return true }
+        guard updated == errSecItemNotFound else { return false }
+        return SecItemAdd(base.merging(values) { $1 } as CFDictionary, nil) == errSecSuccess
     }
+    static func clearKey() { SecItemDelete(base as CFDictionary) }
     static func loadKey() -> String? {
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                kSecAttrAccount as String: account,
-                                kSecReturnData as String: true,
-                                kSecMatchLimit as String: kSecMatchLimitOne]
+        var q = base
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: AnyObject?
         guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
               let data = out as? Data, let s = String(data: data, encoding: .utf8) else { return nil }
@@ -493,6 +497,7 @@ final class RingSync: ObservableObject {
     /// Only proceeds when the ring that answers reports `confirmSerial`, so this cannot
     /// wipe someone else's ring sitting on the same charger.
     func factoryReset(keyHex: String, confirmSerial: String) async -> Bool {
+        guard RingSafety.ringSetupEnabled else { status = RingSafety.blockedMessage; return false }
         guard !busy else { return false }
         guard WorkCoordinator.shared.available else { status = "paused — open the app to reset"; return false }
         connectionIssue = nil
@@ -556,6 +561,7 @@ final class RingSync: ObservableObject {
     /// `existingKeyHex` re-installs a key you already hold instead of minting one.
     /// A ring that still holds a key rejects this; reset it first.
     func pair(existingKeyHex: String? = nil) async -> String? {
+        guard RingSafety.ringSetupEnabled else { status = RingSafety.blockedMessage; return nil }
         guard !busy else { return nil }
         guard WorkCoordinator.shared.available else { status = "paused — open the app to pair"; return nil }
         connectionIssue = nil

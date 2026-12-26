@@ -1,0 +1,68 @@
+name: Build IPA
+# Builds the app for a real iPhone without any Apple account. The result is installed with
+# Sideloadly, which replaces the placeholder signature with the owner's own free one.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["apps/ios/**", "crates/**", "Cargo.*", ".github/workflows/build-ipa.yml"]
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ipa-rust-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: ipa-rust-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Install build tools
+        run: |
+          brew install xcodegen
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - name: Build Rust core
+        run: bash apps/ios/build-xcframework.sh
+      - name: Archive for iPhone
+        working-directory: apps/ios/OuraApp
+        run: |
+          xcodegen generate --spec project-ci.yml
+          set -o pipefail
+          xcodebuild archive -project OuraApp.xcodeproj -scheme OuraApp -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath build/OuraApp.xcarchive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" | tee build.log | grep -E "error:|warning: unre|ARCHIVE" 
+      - name: Package with the requested permissions embedded
+        working-directory: apps/ios/OuraApp
+        run: |
+          mkdir -p build/Payload
+          cp -R build/OuraApp.xcarchive/Products/Applications/OuraApp.app build/Payload/
+          APP=build/Payload/OuraApp.app
+          # An unsigned archive carries no entitlements at all, so a signing tool cannot see
+          # that the app wants HealthKit. An ad-hoc signature records the request.
+          codesign --force --sign - --entitlements OuraApp.entitlements "$APP"
+          codesign -d --entitlements - --xml "$APP" 2>/dev/null | grep -q com.apple.developer.healthkit \
+            || { echo "::error::HealthKit entitlement missing from the package"; exit 1; }
+          # No build may be able to pair with or erase a ring before the owner approves it.
+          if grep -rn "RING_SETUP" project-ci.yml ../../../.github/workflows/ | grep -v build-ipa.yml; then
+            echo "::error::RING_SETUP must stay off"; exit 1
+          fi
+          (cd build && zip -qry Ringfolio.ipa Payload)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ringfolio-${{ github.run_number }}
+          path: apps/ios/OuraApp/build/Ringfolio.ipa
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: apps/ios/OuraApp/build.log

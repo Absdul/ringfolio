@@ -1,0 +1,16 @@
+name: Privacy check
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: No databases, keys or exports in the repository
+        run: |
+          bad=$(git ls-files | grep -iE '\.(db|sqlite|db-wal|db-shm|key|hex|p8|p12|mobileprovision|ipa|ringfolio-backup)$' || true)
+          [ -z "$bad" ] || { echo "::error::private files tracked: $bad"; exit 1; }
+      - name: Secret scan
+        run: |
+          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.21.2 dir /repo --redact --no-banner --exit-code 1

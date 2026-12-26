@@ -350,7 +350,7 @@ struct SyncView: View {
                     .foregroundStyle(Obs.ink2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            pairReset
+            if RingSafety.ringSetupEnabled { pairReset }
         }
     }
 
@@ -500,13 +500,15 @@ struct SyncView: View {
                 SupportRow(icon: "trash", title: "Reset local sync data",
                            detail: "The next sync fetches it again",
                            tint: Obs.alert, disabled: ring.busy) { confirmReset = true }
-                SupportDivider()
-                SupportRow(icon: "exclamationmark.triangle", title: "Factory-reset the ring",
-                           detail: ring.knownSerial == nil
-                               ? "Available after the first sync"
-                               : "Wipes the ring. Pair it again afterwards",
-                           tint: Obs.alert,
-                           disabled: ring.busy || ring.knownSerial == nil || !validKey) { confirmWipeRing = true }
+                if RingSafety.ringSetupEnabled {
+                    SupportDivider()
+                    SupportRow(icon: "exclamationmark.triangle", title: "Factory-reset the ring",
+                               detail: ring.knownSerial == nil
+                                   ? "Available after the first sync"
+                                   : "Wipes the ring. Pair it again afterwards",
+                               tint: Obs.alert,
+                               disabled: ring.busy || ring.knownSerial == nil || !validKey) { confirmWipeRing = true }
+                }
             }
             .background(Obs.alert.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Obs.alert.opacity(0.18)))
@@ -1046,7 +1048,7 @@ struct RootView: View {
         ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("Open Oura").font(Obs.serif(22)).foregroundStyle(Obs.ink)
+                        Text("Ringfolio").font(Obs.serif(22)).foregroundStyle(Obs.ink)
                         Text("beta").font(Obs.mono(9, .medium)).tracking(1.2).foregroundStyle(Obs.muted)
                         Spacer()
                         Button { showProfile = true } label: {
@@ -1246,7 +1248,7 @@ struct BuildStamp: View {
         let info = Bundle.main.infoDictionary
         let short = info?["CFBundleShortVersionString"] as? String ?? "?"
         let build = info?["CFBundleVersion"] as? String ?? "?"
-        var out = "Open Oura \(short) (\(build)) · \(coreVersion())"
+        var out = "Ringfolio \(short) (\(build)) · \(coreVersion())"
         if let prefix { out = prefix + " · " + out }
         if let signed = Self.signedAt {
             out += " · built \(Self.stampFormat.string(from: signed))"
@@ -1274,6 +1276,19 @@ struct BuildStamp: View {
 
 @main
 struct OuraApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @Environment(\.scenePhase) private var phase
     init() { DiagStore.shared.bootstrap() }
-    var body: some Scene { WindowGroup { RootView() } }
+    var body: some Scene {
+        WindowGroup { AppRoot() }
+            .onChange(of: phase) { _, now in if now == .background { BackgroundRefresh.schedule() } }
+    }
+}
+
+/// Until a ring key exists there is no data to show, so the capability check comes first.
+struct AppRoot: View {
+    @State private var showDashboard = Keychain.loadKey() != nil || CommandLine.arguments.contains("-dashboard")
+    var body: some View {
+        if showDashboard { RootView() } else { CapabilityView { showDashboard = true } }
+    }
 }
