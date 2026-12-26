@@ -4,11 +4,43 @@ on:
   push:
     branches: [main]
 concurrency:
-  group: ios-validation-${{ github.ref }}
+  group: ios-validation-${{ github.sha }}
   cancel-in-progress: false
 permissions:
   contents: read
 jobs:
+  # Independent of the simulator, so the two run side by side.
+  core:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: core-rust-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            core-rust-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-
+            ios-rust-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Rust regression tests
+        run: |
+          cargo test --locked --workspace
+          cargo build --locked -p oura-cli
+          python3 tools/test_cli_config.py
+      - name: Python input and clock regression tests
+        run: |
+          python3 -m venv /tmp/py-ci
+          /tmp/py-ci/bin/python -m pip install --quiet numpy
+          /tmp/py-ci/bin/python -m unittest discover -s tools -p test_nssa_inputs.py
+          /tmp/py-ci/bin/python -m unittest discover -s tools -p test_epoch_time.py
+      - name: Web chart regression tests
+        run: |
+          node tools/test_sleep_charts.cjs
+          npm install --prefix /tmp/oura-dom-check jsdom@26 --no-audit --no-fund
+          NODE_PATH=/tmp/oura-dom-check/node_modules node tools/test_day_view.cjs
   simulator:
     runs-on: macos-15
     timeout-minutes: 60
@@ -26,22 +58,6 @@ jobs:
         run: |
           brew install xcodegen
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-      - name: Rust regression tests
-        run: |
-          cargo test --locked --workspace
-          cargo build --locked -p oura-cli
-          python3 tools/test_cli_config.py
-      - name: Python input and clock regression tests
-        run: |
-          python3 -m venv /tmp/py-ci
-          /tmp/py-ci/bin/python -m pip install --quiet numpy
-          /tmp/py-ci/bin/python -m unittest discover -s tools -p test_nssa_inputs.py
-          /tmp/py-ci/bin/python -m unittest discover -s tools -p test_epoch_time.py
-      - name: Web chart regression tests
-        run: |
-          node tools/test_sleep_charts.cjs
-          npm install --prefix /tmp/oura-dom-check jsdom@26 --no-audit --no-fund
-          NODE_PATH=/tmp/oura-dom-check/node_modules node tools/test_day_view.cjs
       - name: Build Rust iOS framework
         run: bash apps/ios/build-xcframework.sh
       - name: Parse model-enabled Swift sources
