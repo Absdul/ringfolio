@@ -27,9 +27,8 @@ pub fn rmssd(ibi_ms: Vec<u16>) -> f64 {
 ///
 /// Models (sleep hypnogram / cardiovascular age / activity sessions) use a
 /// [`oura_summary::ModelRunner`]; on-device we'll pass the `.ptl` torch runner.
-/// For now [`oura_summary::NoModelRunner`] yields the signal-derived panels
-/// (vitals, cardio trend, activity profile, device & data-health, digest) — most
-/// of the dashboard — with model fields null until the torch runner is wired.
+/// [`oura_summary::BundledRunner`] yields the signal-derived panels, plus sleep stages from
+/// the open classifier for nights the ring did not stage. Torch model fields stay null.
 ///
 /// Returns the summary JSON string, or `{ "error": "…" }`.
 #[uniffi::export]
@@ -37,11 +36,47 @@ pub fn summary_json(db_path: String, tz_offset: i64) -> String {
     match oura_summary::build_summary(
         std::path::Path::new(&db_path),
         tz_offset,
-        &oura_summary::NoModelRunner,
+        &oura_summary::BundledRunner,
     ) {
         Ok(v) => v.to_string(),
         Err(e) => json!({ "error": e.to_string() }).to_string(),
     }
+}
+
+/// Everything that may be written to Apple Health since `since_unix` (0 = all), as
+/// `{ items, groups, remove }`; see `oura_summary::health_items`. Or `{ "error": "…" }`.
+#[uniffi::export]
+pub fn health_items_json(db_path: String, tz_offset: i64, since_unix: i64) -> String {
+    match oura_summary::health_export(
+        std::path::Path::new(&db_path),
+        tz_offset,
+        since_unix,
+        &oura_summary::BundledRunner,
+    ) {
+        Ok(v) => v.to_string(),
+        Err(e) => json!({ "error": e.to_string() }).to_string(),
+    }
+}
+
+/// Record the wearer's decision about a workout: `"confirmed"` or `"dismissed"`, with an
+/// optional activity and corrected start and end (unix seconds, both or neither).
+#[uniffi::export]
+pub fn decide_workout(
+    db_path: String,
+    id: String,
+    decision: String,
+    kind: Option<String>,
+    start_unix: Option<i64>,
+    end_unix: Option<i64>,
+) -> Result<(), SyncError> {
+    oura_summary::decide_workout(
+        std::path::Path::new(&db_path),
+        &id,
+        &decision,
+        kind.as_deref(),
+        start_unix.zip(end_unix),
+    )
+    .map_err(|e| SyncError::Failed(e.to_string()))
 }
 
 /// Hourly heart-rate bars for the HR detail screen — one bar per local-clock
@@ -299,6 +334,26 @@ pub struct SyncReport {
     pub events_synced: u32,
     pub inserted: u32,
     pub next_cursor: u32,
+}
+
+/// Receives live beats while [`RingSession::live_heart_rate`] runs.
+#[uniffi::export(callback_interface)]
+pub trait HeartRateListener: Send + Sync {
+    fn on_beat(&self, bpm: u16, ibi_ms: u16);
+}
+
+/// An optional sensor. `mode` is 0 off, 1 automatic, or `None` if the ring did not answer.
+#[derive(uniffi::Record)]
+pub struct RingFeature {
+    pub id: u8,
+    pub name: String,
+    pub mode: Option<u8>,
+}
+
+#[derive(uniffi::Record)]
+pub struct RingStatus {
+    pub battery_pct: u8,
+    pub features: Vec<RingFeature>,
 }
 
 /// What a successful [`RingSession::pair`] installed.
@@ -562,6 +617,55 @@ impl RingSession {
         }
     }
 
+    /// Battery level and which optional sensors are on. Changes nothing on the ring.
+    pub async fn status(&self, key_hex: String) -> Result<RingStatus, SyncError> {
+        self.until_cancelled(async {
+            let client = self.authenticated(&key_hex).await?;
+            let battery = client.battery().await.map_err(failed)?;
+            Ok(RingStatus { battery_pct: battery.percent, features: features(client.capture_features().await) })
+        })
+        .await
+    }
+
+    /// Turn optional sensors on (automatic) or off, and return the modes read back. The
+    /// library refuses any feature outside its list of capture sensors.
+    pub async fn set_features(
+        &self,
+        key_hex: String,
+        on: Vec<u8>,
+        off: Vec<u8>,
+    ) -> Result<Vec<RingFeature>, SyncError> {
+        let changes: Vec<(u8, u8)> =
+            on.into_iter().map(|f| (f, 1)).chain(off.into_iter().map(|f| (f, 0))).collect();
+        self.until_cancelled(async {
+            let client = self.authenticated(&key_hex).await?;
+            client.set_capture_modes(&changes).await.map(features).map_err(failed)
+        })
+        .await
+    }
+
+    /// Stream beats for up to `seconds`, then return the ring to automatic measurement.
+    /// `cancel` leaves it in live mode, which the ring drops by itself within about 20 s.
+    pub async fn live_heart_rate(
+        &self,
+        key_hex: String,
+        seconds: u32,
+        listener: Box<dyn HeartRateListener>,
+    ) -> Result<(), SyncError> {
+        self.until_cancelled(async {
+            let client = self.authenticated(&key_hex).await?;
+            client
+                .live_heart_rate(
+                    std::time::Duration::from_secs(seconds.min(600) as u64),
+                    false,
+                    |s| listener.on_beat(s.bpm, s.ibi_ms),
+                )
+                .await
+                .map_err(failed)
+        })
+        .await
+    }
+
     /// Pair with a **factory-reset** ring: install a 16-byte app-auth key over the
     /// already-connected link and verify it authenticates. This is the on-device
     /// equivalent of the desktop `oura pair`, so a ring can be adopted from the phone
@@ -616,7 +720,39 @@ impl RingSession {
     }
 }
 
+fn failed(e: oura_link::Error) -> SyncError {
+    SyncError::Failed(e.to_string())
+}
+
+fn features(list: Vec<oura_link::client::CaptureFeature>) -> Vec<RingFeature> {
+    list.into_iter().map(|f| RingFeature { id: f.id, name: f.name.to_string(), mode: f.mode }).collect()
+}
+
 impl RingSession {
+    async fn authenticated(&self, key_hex: &str) -> Result<OuraClient<FfiTransport>, SyncError> {
+        let key = parse_key(key_hex)
+            .ok_or_else(|| SyncError::Failed("auth key must be 32 hex chars".into()))?;
+        let client = OuraClient::new(FfiTransport { tx: self.tx.clone(), writer: self.writer.clone() });
+        client.authenticate(&key).await.map_err(failed)?;
+        Ok(client)
+    }
+
+    async fn until_cancelled<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T, SyncError>>,
+    ) -> Result<T, SyncError> {
+        let mut stop = self.stop.subscribe();
+        if let Some(reason) = stop.borrow().clone() {
+            return Err(SyncError::Interrupted { reason });
+        }
+        tokio::select! {
+            biased;
+            _ = stop.changed() => Err(SyncError::Interrupted {
+                reason: stop.borrow().clone().unwrap_or_else(|| "cancelled".into()) }),
+            result = work => result,
+        }
+    }
+
     /// The wipe opcode is assembled here, at the call site, rather than in
     /// `oura-protocol` — upstream deliberately keeps it out of the shared protocol
     /// crate so nothing that merely links the decoder can emit it.
@@ -1292,3 +1428,6 @@ mod raw_event_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod sim_ring_tests;

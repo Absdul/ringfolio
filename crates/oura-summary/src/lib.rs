@@ -12,11 +12,18 @@
 //! *render* it: web `dashboard/web/app.js`, iOS `apps/ios/OuraApp/OuraApp.swift`. See
 //! `docs/clients.md`.
 
+pub mod activity_score;
+pub mod health_items;
 pub mod hourly_hr;
+pub mod readiness;
 pub mod research_export;
 pub mod ring_time;
 pub mod sleep_score;
+pub mod staging;
+pub mod stress;
 pub mod symptoms;
+pub mod timeline;
+pub mod workouts;
 
 /// An unanchored ring-clock epoch at least this long is worth a warning.
 const UNANCHORED_WARN_H: f64 = 12.0;
@@ -96,6 +103,11 @@ pub struct ModelOutputs {
 /// `.ptl` on-device. [`NoModelRunner`] degrades to the signal-derived panels only.
 pub trait ModelRunner {
     fn run(&self, input: ModelInputs) -> ModelOutputs;
+    /// Whether nights that neither the runner nor the ring staged should go through the
+    /// classifier bundled with open_oura (see [`staging`]).
+    fn stage_missing_nights(&self) -> bool {
+        false
+    }
 }
 
 /// No models — vitals / cardio-trend / activity-profile / device / digest only.
@@ -103,6 +115,17 @@ pub struct NoModelRunner;
 impl ModelRunner for NoModelRunner {
     fn run(&self, _: ModelInputs) -> ModelOutputs {
         ModelOutputs::default()
+    }
+}
+
+/// No torch models, but sleep stages from the bundled open classifier.
+pub struct BundledRunner;
+impl ModelRunner for BundledRunner {
+    fn run(&self, _: ModelInputs) -> ModelOutputs {
+        ModelOutputs::default()
+    }
+    fn stage_missing_nights(&self) -> bool {
+        true
     }
 }
 
@@ -120,9 +143,13 @@ pub fn read_profile(db: &Path) -> Demographics {
 }
 pub fn write_profile(db: &Path, v: &Value) -> Result<Demographics> {
     let demo = Demographics::from_json(v);
+    let mut out = demo.to_json();
+    if v["goal_kcal"].is_number() {
+        out["goal_kcal"] = v["goal_kcal"].clone();
+    }
     std::fs::write(
         profile_path(db),
-        serde_json::to_vec_pretty(&demo.to_json())?,
+        serde_json::to_vec_pretty(&out)?,
     )
     .context("writing profile.json")?;
     Ok(demo)
@@ -2068,6 +2095,144 @@ fn make_digest(hrv: &VitalStat, rhr: &VitalStat) -> String {
     s
 }
 
+/// Detect workouts and keep the registry of ids up to date. A damaged registry is reported
+/// rather than replaced: it holds decisions nothing else can restore.
+fn detect_workouts(
+    db: &Path,
+    timeline: &timeline::Timeline,
+    asleep: &[(i64, i64)],
+    weight_kg: f64,
+) -> Result<Value> {
+    let _guard = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let before = workouts::Registry::load(db)?;
+    let mut reg = before.clone();
+    let rows = workouts::to_json(timeline, &workouts::detect(timeline, asleep), &mut reg, weight_kg);
+    if reg != before {
+        reg.save(db)?;
+    }
+    Ok(rows)
+}
+
+/// The app can record a decision while a summary is being computed.
+static REGISTRY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Store the wearer's decision about a workout. Times are unix seconds.
+pub fn decide_workout(
+    db: &Path,
+    id: &str,
+    decision: &str,
+    kind: Option<&str>,
+    span: Option<(i64, i64)>,
+) -> Result<()> {
+    let _guard = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = workouts::Registry::load(db)?;
+    reg.decide(id, decision, kind, span.map(|(s, e)| (s.div_euclid(60), e.div_euclid(60))))?;
+    reg.save(db)
+}
+
+/// Readiness, activity, stress and resilience for the newest day with data.
+#[allow(clippy::too_many_arguments)]
+fn daily_scores(
+    db: &Path,
+    timeline: &timeline::Timeline,
+    asleep: &[(i64, i64)],
+    nights_newest_first: &[Value],
+    sleep_debt: &Value,
+    daily_kcal: &std::collections::BTreeMap<String, f64>,
+    tz: f64,
+    weight_kg: f64,
+) -> Value {
+    const DAY: i64 = 1440;
+    let Some((&last, _)) = timeline.iter().next_back() else {
+        return Value::Null;
+    };
+    let offset = offset_seconds(tz) / 60;
+    let today = (last + offset).div_euclid(DAY) * DAY - offset;
+    let ymd = |start: i64| ymd_label(start as f64 * 60.0, tz);
+    let goal = std::fs::read(profile_path(db))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v["goal_kcal"].as_f64())
+        .filter(|g| (50.0..=5000.0).contains(g))
+        .unwrap_or(activity_score::DEFAULT_GOAL_KCAL);
+
+    // Naps say little about overnight recovery, so only main sleeps are compared.
+    let main: Vec<&Value> = nights_newest_first
+        .iter()
+        .filter(|n| n["in_bed_h"].as_f64().unwrap_or(0.0) * 36_000.0 >= sleep_score::MIN_BASELINE_SLEEP_DS as f64)
+        .collect();
+    let tonight = main.first().filter(|n| n["wake_ymd"].as_str() == Some(&ymd(today)));
+    let readiness = match tonight {
+        None => json!({ "score": null, "status": "no_data", "source": "estimated" }),
+        Some(n) => {
+            let history = |key: &str| main[1..].iter().take(30).filter_map(|n| n[key].as_f64()).collect::<Vec<_>>();
+            readiness::score(&readiness::Input {
+                hrv: n["hrv_ms"].as_f64(),
+                hrv_history: history("hrv_ms"),
+                rhr: n["rhr"].as_f64(),
+                rhr_history: history("rhr"),
+                skin_temp: n["skin_temp"].as_f64(),
+                skin_temp_history: history("skin_temp"),
+                sleep_score: n["sleep_score"]["score"].as_f64(),
+                sleep_debt_min: sleep_debt["valid"]
+                    .as_bool()
+                    .unwrap_or(false)
+                    .then(|| sleep_debt["debt_min"].as_f64())
+                    .flatten(),
+                active_kcal: daily_kcal.get(&ymd(today - DAY)).copied(),
+                active_kcal_history: (2..=15)
+                    .filter_map(|d| daily_kcal.get(&ymd(today - d * DAY)).copied())
+                    .collect(),
+            })
+        }
+    };
+    let stress_days: Vec<Value> = (0..28).map(|d| stress::day(timeline, today - d * DAY, asleep)).collect();
+    json!({
+        "date": ymd(today),
+        "readiness": readiness,
+        "activity": activity_score::score(timeline, today, weight_kg, goal),
+        "stress": stress_days[0],
+        "resilience": stress::resilience(&stress_days),
+    })
+}
+
+/// Everything that may be written to Apple Health since `since` (unix seconds, 0 for all).
+/// See [`health_items`] for the format and what is left out.
+pub fn health_export(
+    db: &Path,
+    tz: impl Into<OffsetHours>,
+    since: i64,
+    runner: &dyn ModelRunner,
+) -> Result<Value> {
+    let tz = tz.into().0;
+    let summary = build_summary(db, tz, runner)?;
+    let demo = read_profile(db);
+    let events = Store::open_read_only(db)
+        .context("opening DB")?
+        .decoded_events()
+        .context("reading events")?;
+    let clock = RingClock::from_events(&events);
+    let timeline = timeline::build(&events, &clock);
+    let sex = match demo.sex {
+        'F' => 1u8,
+        'M' => 0,
+        _ => 2,
+    };
+    Ok(health_items::build(
+        &health_items::Context {
+            events: &events,
+            clock: &clock,
+            timeline: &timeline,
+            summary: &summary,
+            weight_kg: demo.weight_kg,
+            height_m: demo.height_m,
+            bmr_kcal_day: oura_analysis::ported::metabolic::bmr_schofield(demo.age, sex, demo.weight_kg),
+            tz,
+        },
+        since,
+    ))
+}
+
 /// Assemble the full dashboard summary as a JSON value. The torch models are
 /// supplied by `runner` (Python subprocess on desktop, `.ptl` on-device).
 pub fn build_summary(
@@ -2461,6 +2626,18 @@ pub fn build_summary(
     for (start_ds, hypnogram) in ring_hypnograms(&ring_sleeps, &nights, unix_s_at) {
         hyps.entry(start_ds).or_insert(hypnogram);
     }
+    if runner.stage_missing_nights() {
+        for nt in &nights {
+            let key = (nt.start_ds, nt.captured_unix);
+            if !hyps.contains_key(&key) {
+                if let Some(h) =
+                    staging::stage_night(&events, &clock, [nt.start_ds, nt.end_ds, nt.captured_unix], &demo)
+                {
+                    hyps.insert(key, h);
+                }
+            }
+        }
+    }
 
     nights.sort_by(|a, b| {
         unix_s_at(a.start_ds, a.captured_unix)
@@ -2509,12 +2686,14 @@ pub fn build_summary(
         // the N3 recovery, for the displayed hypnogram AND the derived metrics alike.
         let staging_source = hyp.and_then(|h| h["source"].as_str());
         let oura_stages = is_oura_staging(staging_source);
-        let mut full_stages = if oura_stages {
+        // The bundled classifier post-processes its own output, so it is left alone too.
+        let final_stages = oura_stages || staging_source == Some("bundled");
+        let mut full_stages = if final_stages {
             raw_stages.clone()
         } else {
             smooth_stages(&raw_stages, 5)
         };
-        if !oura_stages
+        if !final_stages
             && !full_stages.is_empty()
             && !full_stages.contains(&1)
             && hyp.and_then(|h| h["deep_pct"].as_f64()).unwrap_or(0.0) == 0.0
@@ -2748,7 +2927,15 @@ pub fn build_summary(
 
     let mut prof_sum: std::collections::BTreeMap<String, [f64; 96]> = Default::default();
     let mut prof_cnt: std::collections::BTreeMap<String, [u32; 96]> = Default::default();
-    let mut daily: std::collections::BTreeMap<String, (f64, f64)> = Default::default();
+    let mut daily: std::collections::BTreeMap<String, f64> = Default::default();
+    // Steps need gait evidence; effort alone would count a swim. No evidence, no number.
+    let timeline = timeline::build(&events, &clock);
+    let mut daily_steps: std::collections::BTreeMap<String, f64> = Default::default();
+    for (minute, m) in &timeline {
+        if let Some(steps) = timeline::estimated_steps(m) {
+            *daily_steps.entry(ymd_label(*minute as f64 * 60.0, tz)).or_default() += steps;
+        }
+    }
     let mut met_min: std::collections::BTreeMap<i64, f64> = Default::default();
     let weight = demo.weight_kg;
     // Resting daily expenditure via ecore's Schofield BMR (by age band + sex), instead
@@ -2783,16 +2970,7 @@ pub fn build_summary(
                         .clamp(0.0, 95.0) as usize;
                     prof_sum.entry(key.clone()).or_insert([0.0; 96])[bucket] += (mv - 1.0).max(0.0);
                     prof_cnt.entry(key.clone()).or_insert([0; 96])[bucket] += 1;
-                    let step_rate = if mv >= 7.0 {
-                        150.0
-                    } else if mv >= 2.5 {
-                        105.0
-                    } else {
-                        0.0
-                    };
-                    let e = daily.entry(key).or_insert((0.0, 0.0));
-                    e.0 += (mv - 1.0).max(0.0) * weight / 60.0;
-                    e.1 += step_rate;
+                    *daily.entry(key).or_default() += (mv - 1.0).max(0.0) * weight / 60.0;
                     *met_min.entry((local / 60.0).floor() as i64).or_insert(0.0) +=
                         (mv - 1.0).max(0.0);
                 }
@@ -2826,10 +3004,11 @@ pub fn build_summary(
 
     let activity_daily: Value = daily
         .iter()
-        .map(|(k, (act, steps))| {
-            let steps_r = (steps / 100.0).round() * 100.0;
+        .map(|(k, act)| {
+            let steps_r = daily_steps.get(k).map(|s| (s / 100.0).round() * 100.0);
             // walking distance from steps via ecore's actinfo_steps_to_meters (0.762 m/step)
-            let distance_m = oura_analysis::ported::metabolic::steps_to_meters(steps_r as u32);
+            let distance_m =
+                steps_r.map(|s| oura_analysis::ported::metabolic::steps_to_meters(s as u32));
             (
                 k.clone(),
                 json!({
@@ -3039,6 +3218,20 @@ pub fn build_summary(
 
     let digest = make_digest(&hrv_stat, &rhr_stat);
 
+    let asleep: Vec<(i64, i64)> = nights
+        .iter()
+        .filter(|n| is_dated(n.end_ds, n.captured_unix))
+        .map(|n| {
+            let at = |ds| (unix_s_at(ds, n.captured_unix) / 60.0).floor() as i64;
+            (at(n.start_ds), at(n.end_ds))
+        })
+        .collect();
+    let (workouts, workouts_error) = match detect_workouts(db, &timeline, &asleep, weight) {
+        Ok(w) => (w, Value::Null),
+        Err(e) => (Value::Null, json!(e.to_string())),
+    };
+    let scores = daily_scores(db, &timeline, &asleep, &nights_json, &sleep_debt, &daily, tz, weight);
+
     let mut clock_diag = clock.diagnostics();
     clock_diag["undated_nights"] = json!(undated_nights);
     let mut clock_warnings: Vec<String> = Vec::new();
@@ -3133,6 +3326,10 @@ pub fn build_summary(
         "cardio": cva,
         "fitness": { "vo2max": (vo2max * 10.0).round() / 10.0 },
         "activity": activity,
+        // Model-free workouts with lasting ids and the wearer's decisions; see `workouts`.
+        "workouts": workouts,
+        "workouts_error": workouts_error,
+        "scores": scores,
         "activity_profile": activity_profile,
         "activity_daily": activity_daily,
         "vitals": {
@@ -4179,5 +4376,62 @@ mod tests {
             late_rem_false_deep, 0,
             "late-night REM HRV surge (epochs 570..620) must not be misclassified as N3 deep sleep"
         );
+    }
+
+    /// A made-up ring over a real store: a walk and a ride, exported to Health twice.
+    #[test]
+    fn workouts_scores_and_health_items_come_out_of_a_real_store() {
+        use oura_protocol::events::RingEvent;
+        let dir = std::env::temp_dir().join(format!("ringfolio-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("oura.db");
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let t0 = (now / 60 - 300) * 60;
+        {
+            let store = Store::open(db.to_str().unwrap()).unwrap();
+            let push = |tag: u8, name: &'static str, ds: i64, decoded: Value| {
+                // The store ignores exact repeats, so each made-up event needs its own body.
+                let body = (ds as u32).to_le_bytes().to_vec();
+                store
+                    .insert_event("S1", &RingEvent { tag, name, timestamp: ds as u32, body, decoded: Some(decoded) })
+                    .unwrap();
+            };
+            push(0x42, "time_sync", 0, json!({ "unix_time": t0 }));
+            for m in 0..240i64 {
+                let (met, gait) = match m {
+                    30..=59 => (4.0, true),
+                    120..=164 => (6.5, false),
+                    _ => (1.2, false),
+                };
+                push(0x50, "activity_information", m * 600 + 1, json!({ "state": 0, "met": [met] }));
+                if gait {
+                    push(0x7e, "real_step_event_feature_1", m * 600 + 2, json!({ "fields": [] }));
+                }
+            }
+        }
+        let s = build_summary(&db, 0, &BundledRunner).unwrap();
+        let w = s["workouts"].as_array().unwrap();
+        assert_eq!(w.len(), 2, "{}", s["workouts"]);
+        assert_eq!((w[1]["kind"].as_str(), w[1]["status"].as_str()), (Some("walking"), Some("saved")));
+        assert_eq!((w[0]["suggestion"].as_str(), w[0]["status"].as_str()), (Some("cycling"), Some("review")));
+        assert_eq!(w[1]["duration_min"], 30);
+        assert_eq!(s["scores"]["activity"]["status"], "ready");
+        assert_eq!(s["scores"]["readiness"]["score"], Value::Null);
+        let steps: f64 = s["activity_daily"].as_object().unwrap().values().filter_map(|d| d["steps"].as_f64()).sum();
+        assert!((3200.0..=3400.0).contains(&steps), "only the walk has steps: {steps}");
+
+        let first = health_export(&db, 0, 0, &BundledRunner).unwrap();
+        assert_eq!(first, health_export(&db, 0, 0, &BundledRunner).unwrap(), "exporting twice must match");
+        let ids: Vec<&str> = first["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect();
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!(ids.len(), unique.len(), "ids must be unique");
+
+        decide_workout(&db, w[0]["id"].as_str().unwrap(), "confirmed", Some("cycling"), None).unwrap();
+        decide_workout(&db, w[1]["id"].as_str().unwrap(), "dismissed", None, None).unwrap();
+        let after = health_export(&db, 0, 0, &BundledRunner).unwrap();
+        assert_eq!(after["remove"], json!([format!("workout.{}", w[1]["id"].as_str().unwrap())]));
+        assert!(after.to_string().contains("\"kind\":\"cycling\""));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
