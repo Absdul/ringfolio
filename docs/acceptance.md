@@ -35,7 +35,12 @@ Added with build 3, because Apple's accessory picker replaces ordinary scanning:
 | Background wake-up still works after that | On the phone: Test background wake-up | Passed on build 5 |
 | iOS restarts the app after it is swiped away | On the phone: Test after swiping away | Passed once on build 5 |
 
+Build 7 on the phone: signing, all 12 Health types, saved data, the chosen ring and its connection all passed, and the
+false "Bluetooth is off" is gone. The locked-screen test passed on builds 1 and 2; it was not completed on build 7.
+
 ## Phase 2: foundation (ring untouched)
+
+Every check below passed in GitHub's validation run for build 7.
 
 | Check | How |
 |---|---|
