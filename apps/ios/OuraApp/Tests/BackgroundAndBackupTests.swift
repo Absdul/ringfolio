@@ -118,6 +118,17 @@ final class BackgroundAndBackupTests: XCTestCase {
         XCTAssertTrue(text.contains("kept its current ring key"))
     }
 
+    func testAKeyThatCannotBeSavedIsReported() throws {
+        _ = sandbox(key: madeUpKey)
+        _ = try sql("CREATE TABLE t(v TEXT)")
+        let file = try Backup.export(passphrase: "correct horse")
+        defer { try? FileManager.default.removeItem(at: file) }
+        _ = sandbox(key: nil)
+        Backup.keys = .init(load: { nil }, save: { _ in false })
+        let text = try Backup.restore(Backup.open(Data(contentsOf: file), passphrase: "correct horse"))
+        XCTAssertTrue(text.contains("couldn’t be saved"))
+    }
+
     func testAnInterruptedRestorePutsEverythingBack() throws {
         _ = sandbox(key: nil)
         _ = try sql("CREATE TABLE t(v TEXT); INSERT INTO t VALUES('current')")

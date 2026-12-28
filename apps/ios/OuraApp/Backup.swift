@@ -168,8 +168,14 @@ enum Backup {
         defer { for s in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: staged.path + s) } }
         try database.write(to: staged, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         try install(staged, companions: archive.files.filter { companions.contains($0.key) })
-        let kept = keys.load() != nil && !adoptKey(archive)
-        return kept ? "Restored. This iPhone kept its current ring key." : "Restored. The next sync continues where the backup stopped."
+        // Always try the key: on a new phone the backup holds the only copy.
+        let hadKey = keys.load() != nil
+        let matches = adoptKey(archive)
+        if hadKey, !matches { return "Restored. This iPhone kept its current ring key." }
+        if archive.ringKey != nil, !matches {
+            return "Restored your data, but the ring key couldn’t be saved. Keep this backup and restore it again."
+        }
+        return "Restored. The next sync continues where the backup stopped."
     }
 
     /// The key already here may be newer than the backup's (each ring reset makes a new
