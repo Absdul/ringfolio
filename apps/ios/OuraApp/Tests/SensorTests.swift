@@ -6,16 +6,6 @@ final class SensorTests: XCTestCase {
         modes.sorted { $0.key < $1.key }.map { .init(id: $0.key, name: "Sensor \($0.key)", mode: $0.value) }
     }
 
-    func testSensorsThatAreOffAreTurnedOnUnlessUnwanted() {
-        var s = SensorState()
-        let ring = found([2: 1, 3: 0, 4: 0, 8: nil, 11: 0, 13: 1, 9: 3])
-        XCTAssertEqual(s.changes(for: ring).on, [3, 4, 11])
-        XCTAssertEqual(s.changes(for: ring).off, [])
-        s.unwanted = [4, 13, 8]
-        XCTAssertEqual(s.changes(for: ring).on, [3, 11])
-        XCTAssertEqual(s.changes(for: ring).off, [13])
-    }
-
     func testBackgroundSyncsCheckOnlyEveryFewHours() {
         let now = Date()
         var s = SensorState()

@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Which optional sensors should record, and what the ring last said about them. A reset
-/// leaves them as the ring likes, so they are checked after syncs and switched back on.
+/// leaves them as the ring likes, so they are checked during syncs and switched back on.
 struct SensorState: Codable, Equatable {
     struct Sensor: Codable, Equatable, Identifiable { var id: UInt8; var name: String; var mode: UInt8? }
     struct Charge: Codable, Equatable { var at: Date; var percent: Int }
@@ -14,11 +14,6 @@ struct SensorState: Codable, Equatable {
     var charges: [Charge] = []
     var syncs: [Sync] = []
 
-    /// Only what differs. A sensor that did not answer, or is in a live mode, is left alone.
-    func changes(for found: [Sensor]) -> (on: [UInt8], off: [UInt8]) {
-        (found.filter { $0.mode == 0 && !unwanted.contains($0.id) }.map(\.id),
-         found.filter { $0.mode == 1 && unwanted.contains($0.id) }.map(\.id))
-    }
     /// Background time is short, so an unchanged ring is asked only every few hours.
     func isDue(source: String, now: Date = Date()) -> Bool {
         guard source == "background", let checked else { return true }
@@ -43,27 +38,20 @@ final class RingSensors: ObservableObject {
     }
     private func save() { UserDefaults.standard.set(try? JSONEncoder().encode(state), forKey: Self.key) }
 
-    /// Runs on the link a sync has just finished with. The data is already saved by then, so
-    /// nothing that goes wrong here can make that sync fail.
-    func check(_ session: RingSession, key: String, source: String) async {
-        state.note(sync: source)
-        guard state.isDue(source: source) else { return }
-        do {
-            let status = try await session.status(keyHex: key)
-            var found = Self.sensors(status.features)
-            let change = state.changes(for: found)
-            if !change.on.isEmpty || !change.off.isEmpty {
-                found = Self.sensors(try await session.setFeatures(keyHex: key, on: Data(change.on), off: Data(change.off)))
-            }
-            state.note(battery: Int(status.batteryPct))
-            state.sensors = found
-            state.checked = Date()
-            dlog("sensors", "on=\(change.on) off=\(change.off) now=" + found.map { "\($0.id):\($0.mode.map(String.init) ?? "-")" }.joined(separator: ","))
-        } catch { dlog("sensors", "check failed: \(error)") }
+    /// Goes along with a sync, on its sign-in: the ring hangs up on a second one. Only the
+    /// first attempt asks, so a sensor problem can never keep the data from arriving.
+    func plan(source: String, attempt: Int) -> SensorPlan? {
+        attempt == 1 && state.isDue(source: source) ? SensorPlan(unwanted: Data(state.unwanted.sorted())) : nil
     }
 
-    private static func sensors(_ list: [RingFeature]) -> [SensorState.Sensor] {
-        list.map { .init(id: $0.id, name: $0.name, mode: $0.mode) }
+    func note(_ report: SyncReport, source: String) {
+        state.note(sync: source)
+        guard let ring = report.ring else { return }
+        if let percent = ring.batteryPct { state.note(battery: Int(percent)) }
+        state.sensors = ring.features.map { .init(id: $0.id, name: $0.name, mode: $0.mode) }
+        // A ring that answered nothing is asked again next time.
+        if state.sensors.contains(where: { $0.mode != nil }) { state.checked = Date() }
+        dlog("sensors", state.sensors.map { "\($0.id):\($0.mode.map(String.init) ?? "-")" }.joined(separator: ","))
     }
 }
 

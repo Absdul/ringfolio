@@ -29,6 +29,7 @@ struct SimRing {
     /// Modes of the optional sensors this ring has; one it refuses to switch.
     sensors: Mutex<std::collections::BTreeMap<u8, u8>>,
     refuses: Mutex<Option<u8>>,
+    signed_in: AtomicBool,
 }
 
 struct Link(Arc<SimRing>);
@@ -68,10 +69,19 @@ impl SimRing {
                     Some(k) if oura_protocol::auth::encrypt_nonce(&k, &[7; 15])[..] == *proof => 0,
                     Some(_) => 1,
                 };
+                self.signed_in.store(verdict == 0, Ordering::SeqCst);
                 vec![packet(0x2f, &[0x2e, verdict])]
             }
+            // What the real Ring 5 does: a second sign-in on one link is never answered.
+            [0x2f, _, 0x2b, ..] if self.signed_in.load(Ordering::SeqCst) => {
+                session.cancel("ring disconnected".into());
+                vec![]
+            }
             [0x2f, _, 0x2b, ..] => vec![packet(0x2f, &[&[0x2c][..], &[7; 15]].concat())],
-            [0x2f, _, 0x2d, ..] => vec![packet(0x2f, &[0x2e, 0])],
+            [0x2f, _, 0x2d, ..] => {
+                self.signed_in.store(true, Ordering::SeqCst);
+                vec![packet(0x2f, &[0x2e, 0])]
+            }
             [0x2f, _, 0x41, ..] => vec![packet(0x2f, &[0x00, 0x41])], // use the plain fetch
             [0x2f, _, 0x20, id] => match self.sensors.lock().unwrap().get(id) {
                 Some(mode) => vec![packet(0x2f, &[0x21, *id, *mode, 0, 0, 0])],
@@ -155,7 +165,7 @@ impl Rig {
         let session = RingSession::new(Box::new(Link(ring.clone())));
         let _ = ring.session.set(Arc::downgrade(&session));
         self.ring = ring;
-        session.sync(self.db(), KEY.into(), Box::new(Quiet)).await
+        session.sync(self.db(), KEY.into(), None, Box::new(Quiet)).await
     }
     /// Ring events stored, without the phone's own clock marks.
     fn stored(&self) -> Vec<(u32, u8)> {
@@ -269,7 +279,7 @@ async fn pairing_a_reset_ring_installs_exactly_the_saved_key() {
     assert!(!tags(&ring).contains(&0x1a), "pairing never resets");
     // The key still opens the ring on a new connection, and a different one does not.
     let (_, again) = connect(&ring);
-    assert!(again.status(KEY.into()).await.is_ok() || again.pair_saved_key(KEY.into(), true).await.is_ok());
+    assert!(again.status(KEY.into()).await.is_ok());
     let (_, wrong) = connect(&ring);
     assert!(wrong.status("f".repeat(32)).await.is_err());
 }
@@ -309,26 +319,28 @@ async fn a_ring_that_belongs_to_another_app_is_left_alone() {
 // ── sensors and coverage ──
 
 #[tokio::test(flavor = "multi_thread")]
-async fn one_refused_sensor_does_not_keep_the_others_off() {
+async fn a_sync_switches_sensors_on_without_signing_in_twice() {
+    let rig = Rig::new("sensors", vec![]);
     let ring = Arc::new(SimRing {
-        sensors: Mutex::new([(2, 1), (3, 0), (4, 0), (8, 1), (0x0b, 0), (0x0d, 0)].into()),
+        events: Mutex::new(motion(1000, 30)),
+        sensors: Mutex::new([(2, 3), (3, 0), (4, 0), (0x0b, 0), (0x0d, 1)].into()), // 8 never answers
         refuses: Mutex::new(Some(3)),
         ..Default::default()
     });
     let session = RingSession::new(Box::new(Link(ring.clone())));
     let _ = ring.session.set(Arc::downgrade(&session));
-    let before = session.status(KEY.into()).await.unwrap();
-    assert_eq!(before.battery_pct, 81);
-    let after = session.set_features(KEY.into(), vec![3, 4, 0x0b], vec![0x0d]).await.unwrap();
-    let mode = |id| after.iter().find(|f| f.id == id).unwrap().mode;
-    assert_eq!((mode(3), mode(4), mode(0x0b), mode(0x0d)), (Some(0), Some(1), Some(1), Some(0)));
-    let writes: Vec<u8> =
-        ring.requests.lock().unwrap().iter().filter(|r| r[0] == 0x2f && r[2] == 0x22).map(|r| r[3]).collect();
-    assert_eq!(writes[0], 0x0b, "real steps goes first");
-    // Anything that is not a capture sensor is refused before the ring hears of it.
-    let sent = ring.requests.lock().unwrap().len();
-    assert!(session.set_features(KEY.into(), vec![0x0e], vec![]).await.is_err());
-    assert_eq!(ring.requests.lock().unwrap().len(), sent);
+    let plan = SensorPlan { unwanted: vec![0x0d] };
+    let report = session.sync(rig.db(), KEY.into(), Some(plan), Box::new(Quiet)).await.unwrap();
+    assert_eq!(report.inserted, 30, "the history still arrives in full");
+    let status = report.ring.unwrap();
+    assert_eq!(status.battery_pct, Some(81));
+    let mode = |id| status.features.iter().find(|f| f.id == id).unwrap().mode;
+    assert_eq!((mode(4), mode(0x0b), mode(0x0d)), (Some(1), Some(1), Some(0)));
+    assert_eq!((mode(3), mode(2), mode(8)), (Some(0), Some(3), None), "refused, live, silent");
+    let requests = ring.requests.lock().unwrap();
+    let writes: Vec<u8> = requests.iter().filter(|r| r[0] == 0x2f && r[2] == 0x22).map(|r| r[3]).collect();
+    assert_eq!(writes, [0x0b, 3, 4, 0x0d], "real steps goes first");
+    assert_eq!(requests.iter().filter(|r| r[0] == 0x2f && r[2] == 0x2b).count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

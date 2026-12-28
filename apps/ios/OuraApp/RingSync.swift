@@ -821,7 +821,8 @@ final class RingSync: ObservableObject {
                     }
                     self?.showProgress(stage: stage, bytesLeft: bytesLeft, events: events)
                 }
-                let report = try await s.sync(dbPath: DB.url.path, keyHex: key, progress: progress)
+                let report = try await s.sync(dbPath: DB.url.path, keyHex: key,
+                                              sensors: RingSensors.shared.plan(source: source, attempt: attempt), progress: progress)
                 Keychain.saveKey(key)
                 rememberSerial(report.serial)
                 rememberPeripheral(t.connectedPeripheralID)
@@ -834,7 +835,7 @@ final class RingSync: ObservableObject {
                 clearIncompleteSync()
                 BackgroundSync.shared.startIfPaired()   // first sync after pairing
                 dlog("sync", "OK run=\(runID) inserted=\(report.inserted) events=\(report.eventsSynced) cursor=\(report.nextCursor)")
-                await RingSensors.shared.check(s, key: key, source: source)
+                RingSensors.shared.note(report, source: source)
                 status = "Sync complete."
                 return report
             } catch {
@@ -896,6 +897,8 @@ final class RingSync: ObservableObject {
             status = "Checking pairing key…"
         case "setup":
             status = "Preparing your ring…"
+        case "sensors":
+            status = "Checking your ring’s sensors…"
         case "rebase":
             status = "Recovering ring history…"
             dlog("sync", "saved cursor is absent on ring; rebasing to the new boot epoch")

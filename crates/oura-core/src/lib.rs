@@ -382,6 +382,14 @@ pub struct SyncReport {
     pub events_synced: u32,
     pub inserted: u32,
     pub next_cursor: u32,
+    /// The optional sensors after this sync, if it was asked to check them.
+    pub ring: Option<RingStatus>,
+}
+
+/// Asks a sync to switch every optional sensor on, except these.
+#[derive(uniffi::Record)]
+pub struct SensorPlan {
+    pub unwanted: Vec<u8>,
 }
 
 /// Receives live beats while [`RingSession::live_heart_rate`] runs.
@@ -400,7 +408,7 @@ pub struct RingFeature {
 
 #[derive(uniffi::Record)]
 pub struct RingStatus {
-    pub battery_pct: u8,
+    pub battery_pct: Option<u8>,
     pub features: Vec<RingFeature>,
 }
 
@@ -651,6 +659,7 @@ impl RingSession {
         &self,
         db_path: String,
         key_hex: String,
+        sensors: Option<SensorPlan>,
         progress: Box<dyn SyncProgressListener>,
     ) -> Result<SyncReport, SyncError> {
         let mut stop = self.stop.subscribe();
@@ -661,7 +670,7 @@ impl RingSession {
             biased;
             _ = stop.changed() => Err(SyncError::Interrupted {
                 reason: stop.borrow().clone().unwrap_or_else(|| "cancelled".into()) }),
-            result = self.sync_inner(db_path, key_hex, progress) => result,
+            result = self.sync_inner(db_path, key_hex, sensors, progress) => result,
         }
     }
 
@@ -670,34 +679,7 @@ impl RingSession {
         self.until_cancelled(async {
             let client = self.authenticated(&key_hex).await?;
             let battery = client.battery().await.map_err(failed)?;
-            Ok(RingStatus { battery_pct: battery.percent, features: features(client.capture_features().await) })
-        })
-        .await
-    }
-
-    /// Turn optional sensors on (automatic) or off, and return the modes read back. The
-    /// library refuses any feature outside its list of capture sensors.
-    pub async fn set_features(
-        &self,
-        key_hex: String,
-        on: Vec<u8>,
-        off: Vec<u8>,
-    ) -> Result<Vec<RingFeature>, SyncError> {
-        let mut changes: Vec<(u8, u8)> =
-            on.into_iter().map(|f| (f, 1)).chain(off.into_iter().map(|f| (f, 0))).collect();
-        // Exercise heart rate depends on real steps, so that one goes first.
-        changes.sort_by_key(|c| (c.0 != oura_protocol::protocol::feature::REAL_STEPS, c.0));
-        let capture = oura_protocol::protocol::CAPTURE_FEATURES;
-        if let Some(bad) = changes.iter().find(|c| !capture.iter().any(|f| f.0 == c.0)) {
-            return Err(SyncError::Failed(format!("not a capture sensor: {:#04x}", bad.0)));
-        }
-        self.until_cancelled(async {
-            let client = self.authenticated(&key_hex).await?;
-            // One refusal must not keep the others off. The modes read back tell the truth.
-            for (id, mode) in changes {
-                let _ = client.set_feature_mode(id, mode).await;
-            }
-            Ok(features(client.capture_features().await))
+            Ok(RingStatus { battery_pct: Some(battery.percent), features: features(client.capture_features().await) })
         })
         .await
     }
@@ -926,6 +908,7 @@ impl RingSession {
         &self,
         db_path: String,
         key_hex: String,
+        sensors: Option<SensorPlan>,
         progress: Box<dyn SyncProgressListener>,
     ) -> Result<SyncReport, SyncError> {
         let fail = |e: String| SyncError::Failed(e);
@@ -965,6 +948,15 @@ impl RingSession {
         let _ = client.check_sleep_analysis(false).await;
         let serial = client.serial().await.unwrap_or_else(|_| "unknown".into());
         let info = client.firmware().await.ok();
+        // On this sign-in, because a second one on the same link makes the ring stop answering
+        // and hang up. Before the history, because that is where the ring is known to answer.
+        let ring = match sensors {
+            Some(plan) => {
+                progress.on_progress("sensors".into(), 0, 0);
+                Some(self.apply_sensors(&plan).await)
+            }
+            None => None,
+        };
 
         // Mutex<Store> keeps the future Send across the drain's awaits (rusqlite's
         // Connection is !Sync), while still writing incrementally (no buffering).
@@ -1062,7 +1054,34 @@ impl RingSession {
             events_synced: outcome.events_synced,
             inserted: inserted.into_inner(),
             next_cursor: outcome.next_cursor,
+            ring,
         })
+    }
+
+    /// Switch on what is off and wanted, off what is on and unwanted. Live modes and sensors
+    /// that don't answer are left alone, and one refusal doesn't stop the rest. Needs a link
+    /// that has signed in. The modes returned are read back from the ring.
+    async fn apply_sensors(&self, plan: &SensorPlan) -> RingStatus {
+        // Sensor replies have no end marker, so each costs the whole quiet window. They arrive
+        // in about 0.1 s; the usual 1.5 s would use up the time iOS gives in the background.
+        let client = OuraClient::new(FfiTransport { tx: self.tx.clone(), writer: self.writer.clone() })
+            .with_quiet(std::time::Duration::from_millis(700));
+        let battery_pct = client.battery().await.ok().map(|b| b.percent);
+        let mut found = features(client.capture_features().await);
+        // Exercise heart rate depends on real steps, so that one goes first.
+        let mut order: Vec<usize> = (0..found.len()).collect();
+        order.sort_by_key(|&i| found[i].id != oura_protocol::protocol::feature::REAL_STEPS);
+        for i in order {
+            let id = found[i].id;
+            let target = match (found[i].mode, plan.unwanted.contains(&id)) {
+                (Some(0), false) => 1,
+                (Some(1), true) => 0,
+                _ => continue,
+            };
+            let _ = client.set_feature_mode(id, target).await;
+            found[i].mode = client.feature_status(id).await.ok().map(|s| s.mode);
+        }
+        RingStatus { battery_pct, features: found }
     }
 }
 
@@ -1142,6 +1161,7 @@ mod tests {
                 .sync(
                     "unused.db".into(),
                     "0123456789abcdef0123456789abcdef".into(),
+                    None,
                     Box::new(IgnoreProgress),
                 )
                 .await
