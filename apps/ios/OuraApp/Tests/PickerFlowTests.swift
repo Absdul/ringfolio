@@ -16,7 +16,8 @@ private final class FakePicker: PickerSource {
         if starts { handler(.ready) }
     }
     func show(_ done: @escaping @MainActor (Error?) -> Void) { shown += 1; self.done = done; script(self) }
-    func forgetAll() async { known = [] }
+    var keeps = false
+    func forgetAll() async -> Bool { if keeps { return false }; known = []; return true }
     func close() { closed = true }
     func send(_ e: PickerEvent) { handler?(e) }
     func fail(_ code: Int) { done?(NSError(domain: "test", code: code)) }
@@ -105,6 +106,26 @@ final class PickerFlowTests: XCTestCase {
         XCTAssertTrue(f.status?.text.contains("no window was needed") ?? false)
         let second = try await f.choose(replacing: true)
         XCTAssertEqual(second, new)
+    }
+
+    func testTheWindowWaitsUntilTheRemoveQuestionHasClosed() async throws {
+        var steps: [String] = []
+        let p = picker { p in steps.append("window"); p.send(.opened); p.send(.pairing); p.send(.added(UUID())); p.send(.closed) }
+        p.known = [UUID()]
+        let f = PickerFlow(startLimit: 0.3, openLimit: 0.3, settle: { steps.append("settled") }) { p }
+        _ = try await f.choose(replacing: true)
+        XCTAssertEqual(steps, ["settled", "window"])
+    }
+
+    func testKeepingTheOldRingOrFailingToPairIsExplainedOnce() async {
+        let keeper = picker { _ in }
+        keeper.known = [UUID()]; keeper.keeps = true
+        let kept = await failure(flow([keeper]), replacing: true)
+        XCTAssertEqual(kept, .kept)
+        XCTAssertEqual(keeper.shown, 0)
+        let unpaired = await failure(flow([picker { p in p.send(.opened); p.send(.setupFailed); p.send(.closed) }]))
+        XCTAssertEqual(unpaired, .unpaired)
+        XCTAssertEqual(made.count, 1)
     }
 
     func testTheReportNeverNamesTheRing() {

@@ -607,29 +607,39 @@ final class RingSync: ObservableObject {
             return false
         }
         dlog("pair", "start resuming=\(resuming)")
-        var mayBeInstalled = resuming, chooseAgain = false
+        let d = UserDefaults.standard, sentKey = "ring.pair.sent", linkedKey = "ring.pair.linked"
+        if !resuming { d.set(false, forKey: sentKey) }
+        var mayBeInstalled = resuming && d.bool(forKey: sentKey)
         for attempt in 1...3 {
             do {
                 if RingPicker.isRequired {
-                    // A ring chosen before the reset needs no window. Its Bluetooth identity
-                    // can change, so if it can't be reached the next attempt chooses again.
-                    status = "Looking for your ring…"
-                    rememberPeripheral(try await RingPicker.choose(replacing: chooseAgain))
+                    // A ring chosen before its reset has lost its Bluetooth pairing, so it is
+                    // chosen again until a choice has led to a connection.
+                    status = "Choose your ring in Apple’s window. Allow it if iPhone asks to remove the old one."
+                    dlog("pair", "attempt \(attempt) pairsInWindow=\(RingPicker.pairsInWindow)")
+                    rememberPeripheral(try await RingPicker.choose(replacing: !d.bool(forKey: linkedKey)))
                 }
-            } catch { status = error.localizedDescription; return false }
+            } catch {
+                if error as? PickerFlow.Failure == .unpaired { RingPicker.pairsInWindow.toggle() }
+                status = error.localizedDescription
+                return false
+            }
             let t = BLETransport(nameContains: "Oura", preferredPeripheralID: RingPicker.isRequired ? preferredPeripheralID : nil)
             transport = t
             status = "Connecting. If iPhone asks to pair, tap Pair."
             do {
-                try await t.connect(timeout: 75, direct: RingPicker.isRequired)
+                try await t.connect(timeout: 45, direct: RingPicker.isRequired, alsoScan: true)
+                d.set(true, forKey: linkedKey)
             } catch {
                 dlog("pair", "attempt \(attempt) connect failed: \(error)")
                 dropLink()
                 let problem = PairingProblem(error)
                 status = problem.advice
-                if problem != .other || paused { return false }
-                chooseAgain = attempt == 1
-                continue
+                if problem != .bluetoothOff, !paused {   // next time, choose again the other way
+                    d.set(false, forKey: linkedKey)
+                    RingPicker.pairsInWindow.toggle()
+                }
+                return false
             }
             let s = RingSession(writer: RingWriter(t))
             session = s
@@ -639,6 +649,7 @@ final class RingSync: ObservableObject {
                 s.cancel(reason: "transport closed")
             }
             status = "Giving the ring its new key…"
+            d.set(true, forKey: sentKey)
             do {
                 let report = try await s.pairSavedKey(keyHex: key, maybeInstalled: mayBeInstalled)
                 guard vault.commit(key) else {
@@ -754,7 +765,7 @@ final class RingSync: ObservableObject {
                                  excludedPeripheralIDs: excludedPeripherals)
             transport = t
             do {
-                try await t.connect(timeout: connectTimeout, direct: direct)
+                try await t.connect(timeout: connectTimeout, direct: direct, alsoScan: source != "background")
             } catch {
                 if paused { status = "Sync paused. Return to the app to resume."; return nil }
                 dlog("sync", "BLE connect FAILED: \(error)")

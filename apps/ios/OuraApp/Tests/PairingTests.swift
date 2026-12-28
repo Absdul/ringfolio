@@ -87,5 +87,6 @@ final class PairingTests: XCTestCase {
         XCTAssertEqual(PairingProblem(CBATTError(.insufficientEncryption)), .staleBond)
         XCTAssertEqual(PairingProblem(BLEError.poweredOff), .bluetoothOff)
         XCTAssertEqual(PairingProblem(BLEError.disconnected), .other)
+        XCTAssertEqual(PairingProblem(BLEError.timedOut(stage: "x")), .unreachable)
     }
 }

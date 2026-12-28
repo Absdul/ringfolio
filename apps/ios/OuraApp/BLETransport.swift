@@ -133,7 +133,9 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
     /// only intermittently, so 20 s of scan alone was routinely not enough.
     /// `direct` skips scanning and connects to the remembered ring. It is the only way in the
     /// background, where iOS returns nothing for a scan like this one.
-    func connect(timeout: TimeInterval = 50, direct: Bool = false) async throws {
+    /// `alsoScan` listens for the ring meanwhile and connects to what it hears, because a ring
+    /// that isn't bonded yet can change its address after it was chosen. Foreground only.
+    func connect(timeout: TimeInterval = 50, direct: Bool = false, alsoScan: Bool = false) async throws {
         try Task.checkCancellation()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
@@ -142,11 +144,12 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
                     guard connectCont == nil, writeChar == nil else { c.resume(throwing: BLEError.busy); return }
                     connectCont = c
                     self.direct = direct
+                    self.alsoScan = alsoScan
                     stage = "initializing Bluetooth"
                     notifications = AsyncStream(bufferingPolicy: .bufferingOldest(256)) { self.notifyContinuation = $0 }
                     let work = DispatchWorkItem { [weak self] in
                         guard let self, self.connectCont != nil else { return }
-                        dlog("ble", "timeout stage=\(self.stage) budget=\(timeout)s otherDevices=\(self.otherDevices.count)")
+                        dlog("ble", "timeout stage=\(self.stage) budget=\(timeout)s otherDevices=\(self.otherDevices.count) heard=\(self.heard) state=\(self.peripheral?.state.rawValue ?? -1)")
                         let error: BLEError = self.central.isScanning && self.peripheral == nil
                             ? .ringNotAdvertising(otherDevices: self.otherDevices.count)
                             : .timedOut(stage: self.stage)
@@ -188,6 +191,9 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
     }
 
     private var direct = false
+    private var alsoScan = false
+    private var heard = 0
+    private var lastAsked = Date()
     private func begin() {
         guard direct else { return startScan() }
         guard let id = preferredPeripheralID,
@@ -200,7 +206,34 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         lock.unlock()
         peripheral = known
         known.delegate = self
+        lastAsked = Date()
         central.connect(known, options: nil)
+        if alsoScan {
+            central.scanForPeripherals(withServices: [RingUUID.service],
+                                       options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+        }
+    }
+
+    /// The ring was heard while a direct connection is still pending. iOS only reports rings
+    /// the person has chosen in its picker.
+    private func hear(_ p: CBPeripheral, _ rssi: NSNumber, _ ad: [String: Any]) {
+        heard += 1
+        if heard == 1 { dlog("ble", "ring heard rssi=\(rssi) same=\(p.identifier == peripheral?.identifier) connectable=\(ad[CBAdvertisementDataIsConnectable] ?? "?")") }
+        if let old = peripheral, old.identifier == p.identifier {
+            guard old.state != .connected, Date().timeIntervalSince(lastAsked) > 8 else { return }
+            dlog("ble", "asking iOS to connect again")
+            lastAsked = Date()
+            central.connect(old, options: nil)
+            return
+        }
+        dlog("ble", "ring has a new identity; connecting to that")
+        let old = peripheral
+        lock.lock(); _connectedPeripheralID = p.identifier; lock.unlock()
+        peripheral = p
+        p.delegate = self
+        lastAsked = Date()
+        central.connect(p, options: nil)
+        if let old { central.cancelPeripheralConnection(old) }
     }
 
     private func startScan() {
@@ -280,6 +313,7 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         // ignore a discovery that arrives after the attempt already resolved (e.g. a
         // callback queued just past the timeout) — don't start a stray connection.
         lock.lock(); let active = connectCont != nil; lock.unlock()
+        if direct, active, !closed { return hear(peripheral, RSSI, advertisementData) }
         guard active, !closed, self.peripheral == nil else { return }
         let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
             ?? peripheral.name ?? ""
@@ -361,6 +395,7 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         guard !closed, self.peripheral === peripheral else { return }
         let mtu = peripheral.maximumWriteValueLength(for: .withResponse)
         dlog("ble", "GATT connected (maxWrite=\(mtu)B); discovering the Oura service")
+        if direct { central.stopScan() }
         lock.lock(); stage = "discovering services/characteristics"; lock.unlock()
         peripheral.discoverServices([RingUUID.service])
     }

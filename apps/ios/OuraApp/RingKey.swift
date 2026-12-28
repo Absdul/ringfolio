@@ -56,10 +56,11 @@ enum KeyBackup {
 
 /// Turns what went wrong while pairing into what to do about it.
 enum PairingProblem: Equatable {
-    case refused, staleBond, bluetoothOff, other
+    case refused, staleBond, bluetoothOff, unreachable, other
     init(_ error: Error) {
         let e = error as NSError, text = String(describing: error)
         if case BLEError.poweredOff = error { self = .bluetoothOff }
+        else if case BLEError.timedOut = error { self = .unreachable }
         else if text.contains("set_auth_key status") { self = .refused }
         else if (e.domain == "CBErrorDomain" && [14, 15].contains(e.code)) || (e.domain == "CBATTErrorDomain" && [5, 8, 15].contains(e.code)) { self = .staleBond }
         else { self = .other }
@@ -69,6 +70,7 @@ enum PairingProblem: Equatable {
         case .refused: "The ring refused a new key. It either wasn’t reset, or another app connected to it first. Nothing on the ring was changed."
         case .staleBond: "iPhone still remembers the ring from before the reset. In Settings, Bluetooth, tap the ring’s info button and choose Forget This Device. Then try again and accept the pairing request."
         case .bluetoothOff: "Bluetooth is unavailable. Check it in Settings, then try again."
+        case .unreachable: "iPhone couldn’t connect to the ring. No key was sent. Lift the ring off its charger, put it back, and tap Pair again. Allow it if iPhone asks to remove the accessory, then choose the ring again."
         case .other: "The connection to the ring was lost. Keep it on its charger beside the iPhone and tap Pair again. The new key is saved, so nothing is lost."
         }
     }

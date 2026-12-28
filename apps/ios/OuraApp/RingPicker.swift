@@ -24,9 +24,26 @@ enum RingPicker {
         if #available(iOS 18, *) { return true } else { return false }
     }
 
-    static let flow = PickerFlow(open: {
+    static let flow = PickerFlow(settle: { await settle() }, open: {
         if #available(iOS 18, *) { return ApplePicker() } else { return nil }
     })
+
+    /// Lets iOS do the Bluetooth pairing inside its own window. Without it, iOS never linked to
+    /// a ring that had just been reset. Some iOS versions are reported to fail that way round
+    /// instead, so pairing switches between the two after a failed connection.
+    static var pairsInWindow: Bool {
+        get { !UserDefaults.standard.bool(forKey: "ring.picker.plain") }
+        set { UserDefaults.standard.set(!newValue, forKey: "ring.picker.plain") }
+    }
+
+    /// iOS refuses to open the picker while its "remove accessory" question is still closing.
+    private static func settle() async {
+        var steady = 0
+        for _ in 0..<50 where steady < 4 {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            steady = UIApplication.shared.applicationState == .active ? steady + 1 : 0
+        }
+    }
 
     /// `replacing` forgets the earlier choice first: a factory-reset ring can come back
     /// with a different Bluetooth identity.
@@ -54,7 +71,7 @@ enum RingPicker {
 }
 
 enum PickerEvent: Equatable {
-    case ready, opened, closed, ended
+    case ready, opened, closed, ended, pairing, setupFailed
     case added(UUID?), removed(UUID?)
     case other(String)
 
@@ -65,6 +82,8 @@ enum PickerEvent: Equatable {
         case .opened: "window opened"
         case .closed: "window closed"
         case .ended: "iOS ended the session"
+        case .pairing: "iOS is pairing with the ring"
+        case .setupFailed: "iOS couldn’t set the ring up"
         case .added(let id): id == nil ? "ring added without an identifier" : "ring added"
         case .removed: "ring removed"
         case .other(let what): what
@@ -78,7 +97,8 @@ protocol PickerSource: AnyObject {
     var known: [UUID] { get }
     func activate(_ handler: @escaping @MainActor (PickerEvent) -> Void)
     func show(_ done: @escaping @MainActor (Error?) -> Void)
-    func forgetAll() async
+    /// False if the person chose to keep the ring.
+    func forgetAll() async -> Bool
     func close()
 }
 
@@ -87,15 +107,18 @@ protocol PickerSource: AnyObject {
 @MainActor
 final class PickerFlow: ObservableObject {
     enum Failure: LocalizedError, Equatable {
-        case cancelled, busy, stuck, failed(String)
+        case cancelled, busy, stuck, kept, unpaired, failed(String)
         var errorDescription: String? {
             switch self {
             case .cancelled: "No ring was chosen. Keep it on its charger beside the iPhone and try again."
             case .busy: "Apple’s ring picker is already being opened."
             case .stuck: "iOS thinks a picker is still open. Restart the iPhone, then try again."
+            case .kept: "The ring has to be chosen again. Tap Pair again, and allow it when iPhone asks to remove the accessory."
+            case .unpaired: "iPhone couldn’t finish Bluetooth pairing with the ring. No key was sent."
             case .failed(let why): why
             }
         }
+        var worthRetrying: Bool { ![.cancelled, .kept, .unpaired].contains(self) }
     }
     struct Status: Equatable {
         enum Kind { case working, done, failed }
@@ -105,6 +128,8 @@ final class PickerFlow: ObservableObject {
 
     @Published var status: Status?
     private let open: () -> PickerSource?
+    private let settle: () async -> Void
+    private var setupFailed = false
     private let startLimit: TimeInterval
     private let openLimit: TimeInterval
     private var source: PickerSource?
@@ -117,10 +142,12 @@ final class PickerFlow: ObservableObject {
     private var picked: UUID?
     private var waiting: CheckedContinuation<UUID, Error>?
 
-    init(startLimit: TimeInterval = 5, openLimit: TimeInterval = 8, open: @escaping () -> PickerSource?) {
+    init(startLimit: TimeInterval = 5, openLimit: TimeInterval = 8, settle: @escaping () async -> Void = {},
+         open: @escaping () -> PickerSource?) {
         self.startLimit = startLimit
         self.openLimit = openLimit
         self.open = open
+        self.settle = settle
     }
 
     func choose(replacing: Bool = false) async throws -> UUID {
@@ -132,7 +159,7 @@ final class PickerFlow: ObservableObject {
             let id: UUID
             do {
                 id = try await once(replacing: replacing)
-            } catch let first as Failure where first != .cancelled {
+            } catch let first as Failure where first.worthRetrying {
                 // One more try with a new session, in case iOS lost track of the old one.
                 note("first try failed: \(first.localizedDescription)")
                 drop()
@@ -181,7 +208,11 @@ final class PickerFlow: ObservableObject {
         guard ready, let source else { throw Failure.failed("iOS didn’t start its ring picker. Check that Bluetooth is on, then try again.") }
 
         if replacing {
-            await source.forgetAll()
+            if !source.known.isEmpty {
+                say(.working, "Allow iPhone to remove the ring, so it can be chosen again.")
+                guard await source.forgetAll() else { throw Failure.kept }
+                await settle()
+            }
         } else if let known = source.known.first {
             note("iOS already has the ring, no window needed")
             reused = true
@@ -191,6 +222,7 @@ final class PickerFlow: ObservableObject {
         note("asking iOS to open it")
         picked = nil
         opened = false
+        setupFailed = false
         attempt += 1
         let mine = attempt
         return try await withCheckedThrowingContinuation { c in
@@ -219,7 +251,9 @@ final class PickerFlow: ObservableObject {
         case .added(let id):
             opened = true
             picked = id
-        case .closed: finish(picked.map(Result.success) ?? .failure(Failure.cancelled))
+        case .pairing: say(.working, "Pairing. Accept the request if iPhone shows one.")
+        case .setupFailed: setupFailed = true
+        case .closed: finish(picked.map(Result.success) ?? .failure(setupFailed ? Failure.unpaired : .cancelled))
         case .removed(let id):
             if let id, RingSync.savedPeripheralID == id { RingSync.shared.forgetPeripheral() }
         case .ended:
@@ -256,6 +290,8 @@ private final class ApplePicker: PickerSource {
             case .accessoryAdded: .added(id)
             case .accessoryRemoved: .removed(id)
             case .invalidated: .ended
+            case .pickerSetupPairing: .pairing
+            case .pickerSetupFailed: .setupFailed
             default: .other("event \(event.eventType.rawValue)")
             }
             MainActor.assumeIsolated { handler(mapped) }
@@ -265,14 +301,18 @@ private final class ApplePicker: PickerSource {
     func show(_ done: @escaping @MainActor (Error?) -> Void) {
         let look = ASDiscoveryDescriptor()
         look.bluetoothServiceUUID = RingUUID.service
+        if RingPicker.pairsInWindow { look.supportedOptions = [.bluetoothPairingLE] }
         let item = ASPickerDisplayItem(name: "Oura Ring", productImage: RingPicker.productImage(), descriptor: look)
         session.showPicker(for: [item]) { error in
             Task { @MainActor in done(error) }
         }
     }
 
-    func forgetAll() async {
-        for old in session.accessories { try? await session.removeAccessory(old) }
+    func forgetAll() async -> Bool {
+        for old in session.accessories {
+            do { try await session.removeAccessory(old) } catch { return false }
+        }
+        return true
     }
 
     func close() { session.invalidate() }
