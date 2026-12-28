@@ -18,8 +18,12 @@ final class PulseAndSleepTests: XCTestCase {
     }
 
     /// 100 minutes in 30-second epochs: awake 10, light 30, awake 2, deep 20, awake 0.5, rem 20, light 10, awake 7.5.
-    private let night = [Int](repeating: 4, count: 20) + [Int](repeating: 2, count: 60) + [Int](repeating: 4, count: 4)
-        + [Int](repeating: 1, count: 40) + [4] + [Int](repeating: 3, count: 40) + [Int](repeating: 2, count: 20) + [Int](repeating: 4, count: 15)
+    private let night: [Int] = {
+        let runs: [(code: Int, count: Int)] = [(4, 20), (2, 60), (4, 4), (1, 40), (4, 1), (3, 40), (2, 20), (4, 15)]
+        var out: [Int] = []
+        for run in runs { out += [Int](repeating: run.code, count: run.count) }
+        return out
+    }()
 
     func testTimeInEachStage() {
         let b = Sleep.breakdown(night, inBedS: 6000)
