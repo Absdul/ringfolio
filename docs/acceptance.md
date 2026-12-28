@@ -19,7 +19,8 @@ Phone results are from the owner's iPhone on iOS 27.0.1, build 1, free Apple ID,
 | Data survives a re-sign of the same build | On the phone | Passed |
 | Data, HealthKit and all 12 Health types survive an update | On the phone, build 2 over build 1 | Passed |
 | Unattended re-sign over USB: HealthKit and app ID kept, installed, no failures | `tools/resign`, started by macOS | Passed |
-| App data and Health still work after that re-sign | On the phone | Not confirmed |
+| App data and all 12 Health types still work after the USB re-sign | On the phone | Passed |
+| App data and HealthKit permission still there after the Wi-Fi re-sign | On the phone | Passed; the 12-type test was not repeated |
 | Unattended re-sign over Wi-Fi, no cable | `tools/resign`, started by macOS | Passed on the second try; the first stopped safely when the phone dropped off Wi-Fi |
 | Ring is visible, nothing sent to it | On the phone | Passed |
 | iOS wakes the app in the background for the ring | On the phone | Passed |
