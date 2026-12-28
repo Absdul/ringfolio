@@ -156,7 +156,8 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
                     connectTimeout = work
                     bleQueue.asyncAfter(deadline: .now() + timeout, execute: work)
                     if central.state == .poweredOn { begin() }
-                    else if [.poweredOff, .unauthorized, .unsupported].contains(central.state) {
+                    else if central.state == .poweredOff { waitForRadio() }
+                    else if [.unauthorized, .unsupported].contains(central.state) {
                         finishConnect(.failure(BLEError.poweredOff))
                     }
                 }
@@ -173,6 +174,16 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         case .resetting: return "resetting"
         case .unknown: return "unknown (still initializing)"
         @unknown default: return "state \(state.rawValue)"
+        }
+    }
+
+    /// iOS reports Bluetooth as off for a moment after its ring picker closes. Give up only
+    /// if that lasts; `poweredOn` starts the connection in the meantime.
+    private func waitForRadio() {
+        bleQueue.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, self.connectCont != nil, self.central.state == .poweredOff else { return }
+            self.finishConnect(.failure(BLEError.poweredOff))
+            self.closeOnQueue()
         }
     }
 
@@ -256,6 +267,7 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         case .poweredOn:
             poweredOn = true
             if connectCont != nil { begin() }
+        case .poweredOff where connectCont != nil: waitForRadio()
         case .poweredOff, .unauthorized, .unsupported:
             finishConnect(.failure(BLEError.poweredOff))
             closeOnQueue()

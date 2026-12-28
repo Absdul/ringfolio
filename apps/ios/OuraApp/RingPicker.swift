@@ -11,6 +11,9 @@ import UIKit
 /// picker says "No Accessory Found", even though the service matches. It must not be set on
 /// the descriptor as well: iOS 27 is reported to end the app for that.
 ///
+/// Apple's session and ordinary Bluetooth exclude each other: while the session is open iOS can
+/// report Bluetooth as off. So it is closed as soon as there is an answer; access is kept.
+///
 /// It always searches. iOS can also be asked to hand over a ring found by scanning, but that
 /// request can be ignored without an error and leave the picker blocked.
 ///
@@ -110,6 +113,7 @@ final class PickerFlow: ObservableObject {
     private var ready = false
     private var opened = false
     private var busy = false
+    private var reused = false
     private var picked: UUID?
     private var waiting: CheckedContinuation<UUID, Error>?
 
@@ -122,6 +126,7 @@ final class PickerFlow: ObservableObject {
     func choose(replacing: Bool = false) async throws -> UUID {
         guard !busy else { throw Failure.busy }
         busy = true
+        reused = false
         defer { busy = false }
         do {
             let id: UUID
@@ -134,10 +139,11 @@ final class PickerFlow: ObservableObject {
                 say(.working, "That didn’t open. Trying again…")
                 id = try await once(replacing: replacing)
             }
-            say(.done, "Ring chosen.")
+            drop()
+            say(.done, reused ? "iOS already has your ring, so no window was needed." : "Ring chosen.")
             return id
         } catch {
-            if error as? Failure != .cancelled { drop() }
+            drop()
             note("gave up: \(error.localizedDescription)")
             say(.failed, error.localizedDescription)
             throw error
@@ -177,7 +183,8 @@ final class PickerFlow: ObservableObject {
         if replacing {
             await source.forgetAll()
         } else if let known = source.known.first {
-            note("iOS already lists a chosen ring")
+            note("iOS already has the ring, no window needed")
+            reused = true
             return known
         }
         say(.working, "Opening Apple’s ring picker…")
@@ -239,6 +246,8 @@ private final class ApplePicker: PickerSource {
 
     func activate(_ handler: @escaping @MainActor (PickerEvent) -> Void) {
         session.activate(on: .main) { event in
+            // Arrives several times a second and says nothing the app needs.
+            if event.eventType == .accessoryChanged { return }
             let id = event.accessory?.bluetoothIdentifier
             let mapped: PickerEvent = switch event.eventType {
             case .activated: .ready

@@ -109,7 +109,7 @@ final class BluetoothProbe: NSObject, CBCentralManagerDelegate {
     @MainActor private func checkLink() {
         checkingLink = true
         ProbeLog.shared.set("45-link", "Connects to the chosen ring", .waiting, "Connecting… keep the ring close.")
-        RingPicker.flow.say(.working, "Ring chosen. Checking that it connects, up to 60 seconds…")
+        RingPicker.flow.say(.working, (RingPicker.flow.status?.text ?? "") + " Checking that it connects, up to 60 seconds…")
         start()
         Task { @MainActor [weak self] in
             for _ in 0..<120 {
@@ -117,7 +117,7 @@ final class BluetoothProbe: NSObject, CBCentralManagerDelegate {
                 guard let self else { return }
                 if !self.checkingLink {
                     let ok = ProbeLog.shared.results["45-link"]?.state == .pass
-                    RingPicker.flow.say(ok ? .done : .failed, ok ? "Ring chosen and connected." : "The connection check was stopped.")
+                    RingPicker.flow.say(ok ? .done : .failed, ok ? "Connected to your ring." : "The connection check was stopped.")
                     return
                 }
             }
@@ -227,7 +227,13 @@ final class BluetoothProbe: NSObject, CBCentralManagerDelegate {
         case .unauthorized:
             ProbeLog.shared.set("40-ble", "Finds your ring", .fail, "Bluetooth permission is off for this app.")
         case .poweredOff:
-            ProbeLog.shared.set("40-ble", "Finds your ring", .fail, "Bluetooth is off.")
+            // iOS says this for a moment after its ring picker, so only believe it if it lasts.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self, self.central === central, central.state == .poweredOff else { return }
+                if self.wantsScan { ProbeLog.shared.set("40-ble", "Finds your ring", .fail, "Bluetooth is off.") }
+                if self.checkingLink { ProbeLog.shared.set("45-link", "Connects to the chosen ring", .waiting, "Bluetooth is off. Turn it on.") }
+                self.note("Bluetooth is off")
+            }
         default: break
         }
     }

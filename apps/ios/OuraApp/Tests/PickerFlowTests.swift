@@ -46,6 +46,8 @@ final class PickerFlowTests: XCTestCase {
         let got = try await f.choose()
         XCTAssertEqual(got, id)
         XCTAssertEqual(f.status?.kind, .done)
+        // Left open, Apple's session makes iOS report Bluetooth as off.
+        XCTAssertTrue(made[0].closed)
     }
 
     func testASilentPickerIsRetriedOnceAndThenExplained() async {
@@ -84,7 +86,7 @@ final class PickerFlowTests: XCTestCase {
         let result = await failure(f)
         XCTAssertEqual(result, .cancelled)
         XCTAssertEqual(made.count, 1)
-        XCTAssertFalse(slow.closed)
+        XCTAssertTrue(slow.closed)
     }
 
     func testABlockedPickerSaysToRestart() async {
@@ -96,10 +98,11 @@ final class PickerFlowTests: XCTestCase {
         let old = UUID(), new = UUID()
         let p = picker { p in p.send(.opened); p.send(.added(new)); p.send(.closed) }
         p.known = [old]
-        let f = flow([p])
+        let f = flow([p, p])
         let first = try await f.choose()
         XCTAssertEqual(first, old)
         XCTAssertEqual(p.shown, 0)
+        XCTAssertTrue(f.status?.text.contains("no window was needed") ?? false)
         let second = try await f.choose(replacing: true)
         XCTAssertEqual(second, new)
     }
