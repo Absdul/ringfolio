@@ -63,6 +63,7 @@ targets:
       - path: RingPicker.swift
       - path: RingKey.swift
       - path: RingSensors.swift
+      - path: PulseCheck.swift
       - path: PairingGuide.swift
       - path: AppLifecycle.swift
       - path: BackgroundSync.swift

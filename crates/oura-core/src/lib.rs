@@ -392,7 +392,31 @@ pub struct SensorPlan {
     pub unwanted: Vec<u8>,
 }
 
-/// Receives live beats while [`RingSession::live_heart_rate`] runs.
+/// What [`RingSession::measure_pulse`] found.
+#[derive(uniffi::Record)]
+pub struct PulseReport {
+    pub bpm: u16,
+    /// Beats the average is made of.
+    pub beats: u32,
+}
+
+/// Mean rate over the beats that agree with each other. A missed beat reads as a double
+/// interval and movement as random ones, so both are dropped, and if too many had to be there
+/// is no honest number to give.
+fn steady_pulse(intervals: &[u16]) -> Option<PulseReport> {
+    let mut sorted = intervals.to_vec();
+    sorted.sort_unstable();
+    let middle = *sorted.get(sorted.len() / 2)? as f64;
+    let good: Vec<f64> =
+        intervals.iter().map(|&i| i as f64).filter(|i| (i / middle - 1.0).abs() <= 0.25).collect();
+    if good.len() < 10 || good.len() * 10 < intervals.len() * 6 {
+        return None;
+    }
+    let mean = good.iter().sum::<f64>() / good.len() as f64;
+    Some(PulseReport { bpm: (60_000.0 / mean).round() as u16, beats: good.len() as u32 })
+}
+
+/// Receives live beats while [`RingSession::measure_pulse`] runs.
 #[uniffi::export(callback_interface)]
 pub trait HeartRateListener: Send + Sync {
     fn on_beat(&self, bpm: u16, ibi_ms: u16);
@@ -524,6 +548,7 @@ pub fn add_research_marker(db_path: String, label: String) -> Result<f64, SyncEr
 #[derive(uniffi::Object)]
 pub struct RingSession {
     stop: watch::Sender<Option<String>>,
+    finish_pulse: std::sync::atomic::AtomicBool,
     tx: broadcast::Sender<Vec<u8>>,
     writer: Arc<dyn BleWriter>,
 }
@@ -634,6 +659,7 @@ impl RingSession {
         let (stop, _) = watch::channel(None);
         Arc::new(Self {
             stop,
+            finish_pulse: Default::default(),
             tx,
             writer: Arc::from(writer),
         })
@@ -684,26 +710,59 @@ impl RingSession {
         .await
     }
 
-    /// Stream beats for up to `seconds`, then return the ring to automatic measurement.
-    /// `cancel` leaves it in live mode, which the ring drops by itself within about 20 s.
-    pub async fn live_heart_rate(
+    /// Measure the pulse now: `window_s` seconds counted from the first beat, giving up if there
+    /// is none within `wait_s`. Returns `None` when there was no steady pulse to report.
+    /// The ring is back on automatic measuring before this returns.
+    pub async fn measure_pulse(
         &self,
         key_hex: String,
-        seconds: u32,
+        window_s: u32,
+        wait_s: u32,
         listener: Box<dyn HeartRateListener>,
-    ) -> Result<(), SyncError> {
+    ) -> Result<Option<PulseReport>, SyncError> {
+        use oura_protocol::protocol::{feature::DAYTIME_HR, feature_mode, subscription_mode};
+        use std::time::{Duration, Instant};
         self.until_cancelled(async {
+            let window = Duration::from_secs(window_s.clamp(1, 120) as u64);
+            let wait = Duration::from_secs(wait_s.clamp(1, 60) as u64);
             let client = self.authenticated(&key_hex).await?;
-            client
-                .live_heart_rate(
-                    std::time::Duration::from_secs(seconds.min(600) as u64),
-                    false,
-                    |s| listener.on_beat(s.bpm, s.ibi_ms),
-                )
-                .await
-                .map_err(failed)
+            let beats: Mutex<Vec<(Instant, u16)>> = Mutex::new(Vec::new());
+            let began = Instant::now();
+            let stream = client.live_heart_rate(wait + window + Duration::from_secs(5), false, |s| {
+                beats.lock().unwrap().push((Instant::now(), s.ibi_ms));
+                listener.on_beat(s.bpm, s.ibi_ms);
+            });
+            let enough = async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let first = beats.lock().unwrap().first().map(|b| b.0);
+                    let done = first.map_or(began.elapsed() >= wait, |t| t.elapsed() >= window);
+                    if done || self.finish_pulse.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            };
+            let streamed = tokio::select! {
+                r = stream => r.map_err(failed),
+                _ = enough => Ok(()),
+            };
+            // Stopping early skips the library's own clean-up. Live mode drains the battery.
+            for _ in 0..2 {
+                if client.set_feature_mode(DAYTIME_HR, feature_mode::AUTOMATIC).await.is_ok() {
+                    break;
+                }
+            }
+            let _ = client.set_feature_subscription(DAYTIME_HR, subscription_mode::OFF).await;
+            streamed?;
+            let intervals: Vec<u16> = beats.lock().unwrap().iter().map(|b| b.1).collect();
+            Ok(steady_pulse(&intervals))
         })
         .await
+    }
+
+    /// End `measure_pulse` early, leaving the ring tidy.
+    pub fn finish_pulse(&self) {
+        self.finish_pulse.store(true, Ordering::Relaxed);
     }
 
     /// Pair with a **factory-reset** ring: install a 16-byte app-auth key over the

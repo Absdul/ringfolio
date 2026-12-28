@@ -1,0 +1,42 @@
+import XCTest
+@testable import OuraApp
+
+final class PulseAndSleepTests: XCTestCase {
+    func testTheLiveNumberNeedsAFewBeatsAndIgnoresAMissedOne() {
+        var m = PulseMeter()
+        let start = Date(timeIntervalSince1970: 1000)
+        m.beat(1000, at: start); m.beat(1000, at: start.addingTimeInterval(1))
+        XCTAssertNil(m.bpm)
+        m.beat(1000, at: start.addingTimeInterval(2))
+        XCTAssertEqual(m.bpm, 60)
+        m.beat(1990)
+        XCTAssertEqual(m.bpm, 60)
+        XCTAssertEqual(m.startedAt, start, "the 30 seconds count from the first beat")
+        for _ in 0..<20 { m.beat(500) }
+        XCTAssertEqual(m.bpm, 120)
+        XCTAssertEqual(m.recent.count, 7)
+    }
+
+    /// 100 minutes in 30-second epochs: awake 10, light 30, awake 2, deep 20, awake 0.5, rem 20, light 10, awake 7.5.
+    private let night = [Int](repeating: 4, count: 20) + [Int](repeating: 2, count: 60) + [Int](repeating: 4, count: 4)
+        + [Int](repeating: 1, count: 40) + [4] + [Int](repeating: 3, count: 40) + [Int](repeating: 2, count: 20) + [Int](repeating: 4, count: 15)
+
+    func testTimeInEachStage() {
+        let b = Sleep.breakdown(night, inBedS: 6000)
+        XCTAssertEqual(b.map(\.code), [1, 3, 2, 4])
+        XCTAssertEqual(b.map(\.minutes), [20, 20, 40, 20])
+        XCTAssertEqual(b.map(\.pct), [20, 20, 40, 20])
+        XCTAssertEqual(Sleep.duration(72), "1h 12m")
+        XCTAssertEqual(Sleep.duration(9.6), "10m")
+        // Unrecorded time is not counted as anything.
+        XCTAssertEqual(Sleep.breakdown([0, 0, 2, 2], inBedS: 120).map(\.pct), [0, 0, 100, 0])
+        XCTAssertTrue(Sleep.breakdown([0, 0], inBedS: 60).isEmpty)
+    }
+
+    func testOnlyRealWakeUpsAreCountedAndTheyMatchTheSummary() throws {
+        let w = Sleep.wakeUps(night, inBedS: 6000)
+        XCTAssertEqual(w, [.init(fraction: 0.4, minutes: 2)], "not falling asleep, half a minute, or the final waking")
+        XCTAssertEqual(try XCTUnwrap(Sleep.metrics(night, inBedS: 6000)).awakenings, w.count)
+        XCTAssertTrue(Sleep.wakeUps([4, 4, 4], inBedS: 90).isEmpty)
+    }
+}

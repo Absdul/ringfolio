@@ -30,6 +30,8 @@ struct SimRing {
     sensors: Mutex<std::collections::BTreeMap<u8, u8>>,
     refuses: Mutex<Option<u8>>,
     signed_in: AtomicBool,
+    /// Beat intervals to stream once live heart rate is subscribed to.
+    pulse: Vec<u16>,
 }
 
 struct Link(Arc<SimRing>);
@@ -87,6 +89,10 @@ impl SimRing {
                 Some(mode) => vec![packet(0x2f, &[0x21, *id, *mode, 0, 0, 0])],
                 None => vec![],
             },
+            [0x2f, _, 0x26, 2, 2] => {
+                let beat = |ms: &u16| packet(0x2f, &[0x28, 2, 0, 0, 0, 0, *ms as u8, (*ms >> 8) as u8 | 0x10, 0, 0]);
+                std::iter::once(packet(0x2f, &[0x27, 2, 0])).chain(self.pulse.iter().map(beat)).collect()
+            }
             [0x2f, _, 0x22, id, mode] => {
                 let refused = *self.refuses.lock().unwrap() == Some(*id);
                 if !refused {
@@ -357,4 +363,53 @@ async fn coverage_finds_the_gap_and_reveals_no_values() {
     keys.sort();
     assert_eq!(keys, ["count", "first", "gap_start", "last", "longest_gap_s", "name", "typical_s"]);
     assert!(coverage_json("/nowhere/x.db".into(), 0).contains("error"));
+}
+
+// ── measuring the pulse ──
+
+#[derive(Default)]
+struct Beats(Arc<AtomicUsize>);
+impl HeartRateListener for Beats {
+    fn on_beat(&self, _: u16, _: u16) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+async fn measure(pulse: Vec<u16>, stop_at_once: bool) -> (Option<PulseReport>, usize, Arc<SimRing>) {
+    let ring = Arc::new(SimRing { pulse, ..Default::default() });
+    let session = RingSession::new(Box::new(Link(ring.clone())));
+    let _ = ring.session.set(Arc::downgrade(&session));
+    let heard = Arc::new(AtomicUsize::new(0));
+    if stop_at_once {
+        session.finish_pulse();
+    }
+    let report = session.measure_pulse(KEY.into(), 1, 1, Box::new(Beats(heard.clone()))).await.unwrap();
+    (report, heard.load(Ordering::SeqCst), ring)
+}
+
+/// Whatever happened, the ring must be left measuring by itself, not in its live mode.
+fn left_tidy(ring: &SimRing) -> bool {
+    let requests = ring.requests.lock().unwrap();
+    ring.sensors.lock().unwrap().get(&2) == Some(&1) && requests.last().unwrap()[2..] == [0x26, 2, 0]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn measuring_the_pulse_ignores_a_missed_beat_and_leaves_the_ring_tidy() {
+    let mut pulse = vec![1000; 20];
+    pulse[7] = 1990; // one beat missed
+    let (report, heard, ring) = measure(pulse, false).await;
+    let report = report.unwrap();
+    assert_eq!((report.bpm, report.beats), (60, 19));
+    assert_eq!(heard, 20);
+    assert!(left_tidy(&ring));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_number_is_given_without_a_steady_pulse() {
+    let noise = vec![400, 1900, 700, 1500, 450, 1200, 1990, 600, 900, 1700, 380, 1400, 820, 1950];
+    for (pulse, stop) in [(vec![], false), (noise, false), (vec![1000; 5], false), (vec![], true)] {
+        let (report, _, ring) = measure(pulse, stop).await;
+        assert!(report.is_none());
+        assert!(left_tidy(&ring));
+    }
 }

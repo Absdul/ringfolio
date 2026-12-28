@@ -267,6 +267,53 @@ enum Sleep {
             deepFirstHalfPct: halfPct(1), remFirstHalfPct: halfPct(3))
     }
 
+    struct StageTime: Equatable { var code: Int; var minutes: Double; var pct: Double }
+    /// Time in each stage, deepest first. Shares are of the time that was recorded, so a gap
+    /// is neither sleep nor waking.
+    static func breakdown(_ stages: [Int], inBedS: Double) -> [StageTime] {
+        let known = stages.filter { (1...4).contains($0) }.count
+        guard known > 0, inBedS > 0 else { return [] }
+        let epochMin = inBedS / 60 / Double(stages.count)
+        return [1, 3, 2, 4].map { code in
+            let count = Double(stages.filter { $0 == code }.count)
+            return StageTime(code: code, minutes: count * epochMin, pct: count / Double(known) * 100)
+        }
+    }
+
+    struct WakeUp: Equatable { var fraction: Double; var minutes: Double }
+    /// Each time awake for a minute or more between falling asleep and the final waking. Counts
+    /// the same ones as `metrics`. `fraction` is how far into the night it began.
+    static func wakeUps(_ stages: [Int], inBedS: Double) -> [WakeUp] {
+        guard !stages.isEmpty, inBedS > 0,
+              let onset = stages.firstIndex(where: { (1...3).contains($0) }),
+              let last = stages.lastIndex(where: { (1...3).contains($0) }) else { return [] }
+        let epochMin = inBedS / 60 / Double(stages.count)
+        let least = max(1, Int((1.0 / epochMin).rounded(.up)))
+        var out: [WakeUp] = [], i = onset
+        while i <= last {
+            guard stages[i] == 4 else { i += 1; continue }
+            let start = i
+            while i <= last, stages[i] == 4 { i += 1 }
+            if i - start >= least { out.append(.init(fraction: Double(start) / Double(stages.count), minutes: Double(i - start) * epochMin)) }
+        }
+        return out
+    }
+
+    static func duration(_ minutes: Double) -> String {
+        let m = max(0, Int(minutes.rounded()))
+        return m >= 60 ? "\(m / 60)h \(m % 60)m" : "\(m)m"
+    }
+
+    /// The night in one line, for the home screen.
+    static func oneLine(_ n: NightRow) -> String {
+        let parts = breakdown(n.analysisStages, inBedS: n.durationS)
+        guard !parts.isEmpty else { return "" }
+        let time = { (code: Int) in duration(parts.first { $0.code == code }?.minutes ?? 0) }
+        var line = "deep \(time(1)) · rem \(time(3)) · light \(time(2))"
+        if n.stagingComplete { line += " · woke \(wakeUps(n.analysisStages, inBedS: n.durationS).count)×" }
+        return line
+    }
+
     /// asleep seconds for a night from its (smoothed) stages.
     static func asleepS(_ stages: [Int], inBedS: Double) -> Int {
         let n = stages.count
@@ -989,19 +1036,50 @@ private struct SignalCanvas: View {
     }
 }
 
-// stage-proportion bar (Deep/Light/REM/Awake)
-private struct StageBar: View {
+// time in each stage, and when the night was interrupted
+private struct StageBreakdown: View {
     let n: NightRow
     var body: some View {
-        GeometryReader { geo in
-            HStack(spacing: 0) {
-                ForEach([(1, n.deep_pct), (2, n.light_pct), (3, n.rem_pct), (4, n.wake_pct)], id: \.0) { code, pct in
-                    Rectangle().fill(Obs.stage(code)).frame(width: geo.size.width * CGFloat((pct ?? 0) / 100))
+        let parts = Sleep.breakdown(n.analysisStages, inBedS: n.durationS)
+        let wakes = Sleep.wakeUps(n.analysisStages, inBedS: n.durationS)
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(parts, id: \.code) { p in
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(stageName(p.code)).font(Obs.prose(14)).foregroundStyle(Obs.ink)
+                        Spacer()
+                        Text(Sleep.duration(p.minutes)).font(Obs.mono(15, .medium)).foregroundStyle(Obs.ink)
+                        Text("\(Int(p.pct.rounded()))%").font(Obs.mono(11)).foregroundStyle(Obs.ink2)
+                            .frame(width: 40, alignment: .trailing)
+                    }
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Obs.rule)
+                            Capsule().fill(Obs.stage(p.code)).frame(width: geo.size.width * p.pct / 100)
+                        }
+                    }
+                    .frame(height: 6)
                 }
-                Spacer(minLength: 0)
+                .accessibilityElement(children: .combine)
             }
+            if n.stagingComplete {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(wakes.isEmpty ? "You didn’t wake up during the night"
+                         : "You woke up \(wakes.count) time\(wakes.count == 1 ? "" : "s")")
+                        .font(Obs.prose(16, .medium)).foregroundStyle(Obs.ink)
+                    ForEach(Array(wakes.enumerated()), id: \.offset) { _, w in
+                        HStack {
+                            Text(clockAt(nightWindow(n), w.fraction)).font(Obs.mono(12)).foregroundStyle(Obs.ink2)
+                            Spacer()
+                            Text("awake \(Sleep.duration(w.minutes))").font(Obs.mono(12)).foregroundStyle(Obs.ink2)
+                        }
+                    }
+                }
+            }
+            Text(n.staging_source == "ring" ? "Stages worked out by the ring."
+                 : "Stages estimated from heart rate, movement and temperature. Not a medical measurement.")
+                .font(.footnote).foregroundStyle(Obs.ink2).fixedSize(horizontal: false, vertical: true)
         }
-        .frame(height: 10).clipShape(RoundedRectangle(cornerRadius: 3))
     }
 }
 
@@ -1614,13 +1692,7 @@ struct SleepReport: View {
                 Polysomnograph(night: n)
 
                 Rule("Sleep stages")
-                StageBar(n: n)
-                HStack(spacing: 16) {
-                    ForEach([("Deep", n.deep_pct), ("Light", n.light_pct), ("REM", n.rem_pct), ("Awake", n.wake_pct)], id: \.0) { name, pct in
-                        Text(name).font(Obs.mono(11)).foregroundStyle(Obs.ink2)
-                            + Text(" \(Int(pct ?? 0))%").font(Obs.mono(11, .medium)).foregroundStyle(Obs.ink)
-                    }
-                }
+                StageBreakdown(n: n)
                 if let m = metrics { clinicalGrid(m) }
 
                 let auto = Sleep.autonomic(night: n,
@@ -1812,12 +1884,8 @@ struct SleepReport: View {
             let tint: Color = e >= 85 ? Obs.good : e < 75 ? Obs.bad : Obs.ink
             out.append(Finding(icon: "moon.zzz", tint: tint, label: "Asleep while in bed", value: "\(Int(e))%", detail: nil))
         }
-        if let dp = n.deep_pct {
-            out.append(Finding(icon: "waveform.path", tint: Obs.deep, label: "Deep sleep", value: "\(Int(dp))%", detail: nil))
-        }
-        if let rp = n.rem_pct {
-            let detail = m?.remLatencyMin.map { "first REM \(Int($0.rounded())) min after onset" }
-            out.append(Finding(icon: "eye", tint: Obs.rem, label: "REM sleep", value: "\(Int(rp))%", detail: detail))
+        if let first = m?.remLatencyMin {
+            out.append(Finding(icon: "eye", tint: Obs.rem, label: "First REM sleep", value: "\(Int(first.rounded())) min", detail: "after falling asleep"))
         }
         if let m {
             let n = m.awakenings

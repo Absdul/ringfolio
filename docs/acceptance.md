@@ -73,7 +73,8 @@ Every check below passed in GitHub's validation run for build 7.
 | The app cannot erase a ring | `CapabilityTests`, Build IPA workflow |
 | Pairing with the real ring | Build 8 never connected. Build 9, Dec 28: paired at the first try and synced 3,390 records without a retry |
 | The saved backup holds the ring's key | Build 9, Dec 28: reopened and confirmed on the phone |
-| Optional sensors are switched on after a reset, and a refused one doesn't block the rest | `sim_ring_tests`. Build 10, Dec 28: failed three times, because the ring hangs up on a second sign-in; no data lost. Build 11 checks them on the sync's own sign-in: not run |
+| Optional sensors are switched on after a reset, and a refused one doesn't block the rest | `sim_ring_tests`. Build 10, Dec 28: failed three times, because the ring hangs up on a second sign-in; no data lost. Build 11, Dec 28: all six sensors on |
+| Heart rate on demand gives no number without a steady pulse, and leaves the ring measuring by itself | `sim_ring_tests`. With the real ring: not run |
 
 Not provable before pairing: background sync with the real ring, and anything about which
 sensors the ring records, how often, or what they cost in battery.

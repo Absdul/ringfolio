@@ -31,7 +31,11 @@ struct TodayCard: View {
                         }
                         Text("\(n.start ?? "–") → \(n.end ?? "–")")
                             .font(Obs.mono(12)).foregroundStyle(Obs.ink2)
-                        if n.hasHypnogram { Hypnogram(stages: n.hypnogram!, height: 28) }
+                        if n.hasHypnogram {
+                            Hypnogram(stages: n.hypnogram!, height: 28)
+                            Text(Sleep.oneLine(n)).font(Obs.mono(11)).foregroundStyle(Obs.ink2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         else if let e = n.efficiency {
                             Text("efficiency \(Int(e))%").font(Obs.mono(12))
                                 .foregroundStyle(e >= 85 ? Obs.good : (e < 75 ? Obs.bad : Obs.ink2))
@@ -1109,14 +1113,17 @@ struct RootView: View {
                                       delta: s.vitals.hrv.delta_pct, series: s.vitals.hrv.series,
                                       baseline: s.vitals.hrv.baseline,
                                       action: { vital = .hrv })
-                            VitalCell(tag: "heart rate",
-                                      value: f(latestHR?.latest ?? s.vitals.rhr.latest), unit: "bpm",
-                                      series: s.vitals.rhr.series,
-                                      baseline: s.vitals.rhr.baseline,
-                                      deltaGoodWhenPositive: false,
-                                      detail: latestHR.map { latestLabel(date: $0.date, time: $0.hm) }
-                                          ?? "nightly minimum",
-                                      action: { vital = .heartRate })
+                            VStack(alignment: .leading, spacing: 10) {
+                                VitalCell(tag: "heart rate",
+                                          value: f(latestHR?.latest ?? s.vitals.rhr.latest), unit: "bpm",
+                                          series: s.vitals.rhr.series,
+                                          baseline: s.vitals.rhr.baseline,
+                                          deltaGoodWhenPositive: false,
+                                          detail: latestHR.map { latestLabel(date: $0.date, time: $0.hm) }
+                                              ?? "nightly minimum",
+                                          action: { vital = .heartRate })
+                                PulseButton()
+                            }
                         }
                         HStack(alignment: .top, spacing: 24) {
                             VitalCell(tag: "skin temp",

@@ -297,6 +297,7 @@ struct VitalTrendView: View {
                         // Heart rate is the one vital with all-day coverage, so it gets
                         // the hour-by-hour range view above the nightly trend.
                         if kind == .heartRate {
+                            PulseButton()
                             HourlyHeartRateSection()
                             ObsTag("nightly resting", icon: "moon.fill")
                         }

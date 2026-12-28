@@ -314,6 +314,7 @@ final class SyncProgressBridge: SyncProgressListener, @unchecked Sendable {
 @MainActor
 final class RingSync: ObservableObject {
     @Published var status: String = ""
+    private var pulseStopped = false
     @Published var busy = false
     @Published private(set) var exportStatus: String?
     @Published var connectionIssue: String?
@@ -672,6 +673,68 @@ final class RingSync: ObservableObject {
             }
         }
         return false
+    }
+
+    enum PulseOutcome: Equatable { case measured(Int), unclear, failed(String) }
+    static let pulseSeconds = 30
+
+    /// Heart rate right now, over 30 seconds counted from the first beat.
+    func measurePulse(onBeat: @escaping @MainActor (UInt16) -> Void) async -> PulseOutcome {
+        pulseStopped = false
+        // Opening the app often starts a sync, and the ring talks to one caller at a time.
+        for _ in 0..<240 where busy && !pulseStopped { try? await Task.sleep(nanoseconds: 250_000_000) }
+        guard !pulseStopped else { return .failed("Stopped.") }
+        guard !busy else { return .failed("The ring is still syncing. Try again in a moment.") }
+        guard let key = Keychain.loadKey(), !RingPicker.isRequired || preferredPeripheralID != nil else {
+            return .failed("Pair your ring first.")
+        }
+        guard WorkCoordinator.shared.available else { return .failed("Open the app to measure.") }
+        busy = true
+        paused = false
+        status = "Connecting to your ring…"
+        await WorkGate.shared.acquire()
+        IdleTimerLock.acquire("ring-pulse")
+        defer {
+            busy = false
+            status = ""
+            IdleTimerLock.release("ring-pulse")
+            Task { await WorkGate.shared.release() }
+            dropLink()
+        }
+        guard !pulseStopped else { return .failed("Stopped.") }
+        let t = BLETransport(nameContains: "Oura", preferredPeripheralID: preferredPeripheralID)
+        transport = t
+        do {
+            try await t.connect(timeout: 25, direct: RingPicker.isRequired, alsoScan: true)
+        } catch {
+            dlog("pulse", "connect failed: \(error)")
+            return .failed(pulseStopped ? "Stopped." : "Couldn’t reach your ring. Keep it close to the iPhone and try again.")
+        }
+        let s = RingSession(writer: RingWriter(t))
+        session = s
+        if pulseStopped { s.finishPulse() }
+        let frames = t.notifications
+        pump = Task {
+            for await frame in frames { s.pushFrame(data: frame) }
+            s.cancel(reason: "transport closed")
+        }
+        status = "Looking for your pulse. Keep your hand still."
+        do {
+            let found = try await s.measurePulse(keyHex: key, windowS: UInt32(Self.pulseSeconds), waitS: 25, listener: PulseListener(onBeat))
+            // How it went, never the heart rate itself.
+            dlog("pulse", "steady=\(found != nil) beats=\(found?.beats ?? 0)")
+            guard !pulseStopped, let found else { return pulseStopped ? .failed("Stopped.") : .unclear }
+            return .measured(Int(found.bpm))
+        } catch {
+            dlog("pulse", "failed: \(error)")
+            return .failed("The connection to the ring was lost. Try again.")
+        }
+    }
+
+    /// Ends a running check. Once the ring is measuring, the core switches that off first.
+    func stopPulse() {
+        pulseStopped = true
+        session?.finishPulse()
     }
 
     private func dropLink() {
