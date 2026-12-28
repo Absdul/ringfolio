@@ -171,17 +171,6 @@ final class BackgroundAndBackupTests: XCTestCase {
         XCTAssertGreaterThan(RingPicker.productImage().size.width, 0)
     }
 
-    func testARingFoundEarlierIsHandedOverOnce() throws {
-        let d = try XCTUnwrap(UserDefaults(suiteName: "picker-test"))
-        defer { d.removePersistentDomain(forName: "picker-test") }
-        XCTAssertNil(RingPicker.earlierRing(d))
-        let id = UUID()
-        d.set(id.uuidString, forKey: "capability.ble.peripheral")
-        XCTAssertEqual(RingPicker.earlierRing(d), id)
-        d.set(true, forKey: "ring.picker.handover.tried")
-        XCTAssertNil(RingPicker.earlierRing(d))
-    }
-
     /// Without a chosen ring, nothing automatic may open the picker or start Bluetooth.
     @MainActor func testAutomaticSyncNeverOpensThePicker() async {
         RingSync.shared.forgetPeripheral()

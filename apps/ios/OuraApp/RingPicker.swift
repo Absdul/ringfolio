@@ -1,5 +1,6 @@
 import AccessorySetupKit
 import CoreBluetooth
+import SwiftUI
 import UIKit
 
 /// Apple's accessory picker. From iOS 26, only apps that set up their accessory this way are
@@ -10,42 +11,30 @@ import UIKit
 /// picker says "No Accessory Found", even though the service matches. It must not be set on
 /// the descriptor as well: iOS 27 is reported to end the app for that.
 ///
+/// It always searches. iOS can also be asked to hand over a ring found by scanning, but that
+/// request can be ignored without an error and leave the picker blocked.
+///
 /// Choosing a ring only grants access. It sends the ring nothing.
 @MainActor
 enum RingPicker {
-    enum Failure: LocalizedError {
-        case cancelled, failed(String)
-        var errorDescription: String? {
-            switch self {
-            case .cancelled: "No ring was chosen."
-            case .failed(let why): "Apple’s ring picker didn’t open: \(why)"
-            }
-        }
-    }
-
     nonisolated static var isRequired: Bool {
         if #available(iOS 18, *) { return true } else { return false }
     }
 
+    static let flow = PickerFlow(open: {
+        if #available(iOS 18, *) { return ApplePicker() } else { return nil }
+    })
+
     /// `replacing` forgets the earlier choice first: a factory-reset ring can come back
     /// with a different Bluetooth identity.
     static func choose(replacing: Bool = false) async throws -> UUID {
-        guard #available(iOS 18, *) else { throw Failure.failed("it needs iOS 18") }
+        guard UIApplication.shared.applicationState == .active else {
+            throw PickerFlow.Failure.failed("Ringfolio has to be open on screen.")
+        }
         // The picker refuses to open while the app holds a Bluetooth manager.
         BackgroundSync.shared.letGo()
         BluetoothProbe.shared.letGo()
-        return try await PickerSession.shared.choose(replacing: replacing)
-    }
-
-    /// A ring an earlier build found by scanning. iOS can hand it over without searching.
-    nonisolated static func earlierRing(_ d: UserDefaults = .standard) -> UUID? {
-        guard !d.bool(forKey: "ring.picker.handover.tried") else { return nil }
-        return d.string(forKey: "capability.ble.peripheral").flatMap(UUID.init(uuidString:))
-    }
-
-    static func note(_ text: String) {
-        ProbeLog.shared.event("picker: " + text, locked: false)
-        dlog("picker", text)
+        return try await flow.choose(replacing: replacing)
     }
 
     static func productImage() -> UIImage {
@@ -61,52 +50,176 @@ enum RingPicker {
     }
 }
 
-@available(iOS 18, *)
+enum PickerEvent: Equatable {
+    case ready, opened, closed, ended
+    case added(UUID?), removed(UUID?)
+    case other(String)
+
+    /// For the report. Never includes the ring's identifier.
+    var text: String {
+        switch self {
+        case .ready: "iOS is ready"
+        case .opened: "window opened"
+        case .closed: "window closed"
+        case .ended: "iOS ended the session"
+        case .added(let id): id == nil ? "ring added without an identifier" : "ring added"
+        case .removed: "ring removed"
+        case .other(let what): what
+        }
+    }
+}
+
+/// The few things needed from Apple's session, so tests can stand in for it.
 @MainActor
-private final class PickerSession {
-    static let shared = PickerSession()
-    private let session = ASAccessorySession()
-    private var ready = false
-    private var broken = false
-    private var picked: UUID?
+protocol PickerSource: AnyObject {
+    var known: [UUID] { get }
+    func activate(_ handler: @escaping @MainActor (PickerEvent) -> Void)
+    func show(_ done: @escaping @MainActor (Error?) -> Void)
+    func forgetAll() async
+    func close()
+}
+
+/// Runs one choice from tap to answer. Every wait before the window is visible has a limit,
+/// and what is happening is always in `status`.
+@MainActor
+final class PickerFlow: ObservableObject {
+    enum Failure: LocalizedError, Equatable {
+        case cancelled, busy, stuck, failed(String)
+        var errorDescription: String? {
+            switch self {
+            case .cancelled: "No ring was chosen. Keep it on its charger beside the iPhone and try again."
+            case .busy: "Apple’s ring picker is already being opened."
+            case .stuck: "iOS thinks a picker is still open. Restart the iPhone, then try again."
+            case .failed(let why): why
+            }
+        }
+    }
+    struct Status: Equatable {
+        enum Kind { case working, done, failed }
+        var kind: Kind
+        var text: String
+    }
+
+    @Published var status: Status?
+    private let open: () -> PickerSource?
+    private let startLimit: TimeInterval
+    private let openLimit: TimeInterval
+    private var source: PickerSource?
+    private var session = 0
     private var attempt = 0
+    private var ready = false
+    private var opened = false
+    private var busy = false
+    private var picked: UUID?
     private var waiting: CheckedContinuation<UUID, Error>?
 
-    private init() {
-        session.activate(on: .main) { [weak self] event in
-            let kind = event.eventType, id = event.accessory?.bluetoothIdentifier
-            MainActor.assumeIsolated { self?.handle(kind, id) }
+    init(startLimit: TimeInterval = 5, openLimit: TimeInterval = 8, open: @escaping () -> PickerSource?) {
+        self.startLimit = startLimit
+        self.openLimit = openLimit
+        self.open = open
+    }
+
+    func choose(replacing: Bool = false) async throws -> UUID {
+        guard !busy else { throw Failure.busy }
+        busy = true
+        defer { busy = false }
+        do {
+            let id: UUID
+            do {
+                id = try await once(replacing: replacing)
+            } catch let first as Failure where first != .cancelled {
+                // One more try with a new session, in case iOS lost track of the old one.
+                note("first try failed: \(first.localizedDescription)")
+                drop()
+                say(.working, "That didn’t open. Trying again…")
+                id = try await once(replacing: replacing)
+            }
+            say(.done, "Ring chosen.")
+            return id
+        } catch {
+            if error as? Failure != .cancelled { drop() }
+            note("gave up: \(error.localizedDescription)")
+            say(.failed, error.localizedDescription)
+            throw error
         }
     }
 
-    private func handle(_ kind: ASAccessoryEventType, _ id: UUID?) {
-        RingPicker.note(Self.name(kind) + (id == nil ? "" : ", ring identified"))
-        switch kind {
-        case .activated: ready = true
-        case .migrationComplete:
-            picked = id ?? session.accessories.compactMap(\.bluetoothIdentifier).first
-            if let picked { finish(.success(picked)) }
-        case .accessoryAdded: picked = id
-        case .accessoryRemoved: if let id, RingSync.savedPeripheralID == id { RingSync.shared.forgetPeripheral() }
-        case .pickerDidDismiss: finish(picked.map(Result.success) ?? .failure(RingPicker.Failure.cancelled))
-        case .invalidated:
-            broken = true
-            finish(.failure(RingPicker.Failure.failed("the session ended")))
-        default: break
+    func say(_ kind: Status.Kind, _ text: String) { status = Status(kind: kind, text: text) }
+
+    private func note(_ text: String) {
+        ProbeLog.shared.event("picker: " + text, locked: false)
+        dlog("picker", text)
+    }
+
+    private func drop() {
+        session += 1   // late events from the old session no longer count
+        source?.close()
+        source = nil
+        ready = false
+    }
+
+    private func once(replacing: Bool) async throws -> UUID {
+        say(.working, "Starting Apple’s ring picker…")
+        if source == nil {
+            guard let new = open() else { throw Failure.failed("This needs iOS 18 or later.") }
+            session += 1
+            let mine = session
+            source = new
+            new.activate { [weak self] event in
+                guard let self, self.session == mine else { return }
+                self.handle(event)
+            }
+        }
+        let deadline = Date().addingTimeInterval(startLimit)
+        while !ready, source != nil, Date() < deadline { try await Task.sleep(nanoseconds: 50_000_000) }
+        guard ready, let source else { throw Failure.failed("iOS didn’t start its ring picker. Check that Bluetooth is on, then try again.") }
+
+        if replacing {
+            await source.forgetAll()
+        } else if let known = source.known.first {
+            note("iOS already lists a chosen ring")
+            return known
+        }
+        say(.working, "Opening Apple’s ring picker…")
+        note("asking iOS to open it")
+        picked = nil
+        opened = false
+        attempt += 1
+        let mine = attempt
+        return try await withCheckedThrowingContinuation { c in
+            waiting = c
+            source.show { [weak self] error in
+                guard let self, self.attempt == mine, let error else { return }   // success arrives as events
+                // 500 is Apple's "picker already active".
+                self.finish(.failure((error as NSError).code == 500 ? Failure.stuck
+                    : Failure.failed("Apple’s ring picker didn’t open: \(error.localizedDescription)")))
+            }
+            Task { @MainActor [weak self, openLimit] in
+                try? await Task.sleep(nanoseconds: UInt64(openLimit * 1_000_000_000))
+                guard let self, self.attempt == mine, !self.opened else { return }
+                self.finish(.failure(Failure.failed("iOS didn’t open its ring picker. Close and reopen Ringfolio, then try again.")))
+            }
         }
     }
 
-    private static func name(_ kind: ASAccessoryEventType) -> String {
-        switch kind {
-        case .activated: "ready"
-        case .accessoryAdded: "ring added"
-        case .accessoryRemoved: "ring removed"
-        case .accessoryChanged: "ring changed"
-        case .migrationComplete: "handed over"
-        case .pickerDidPresent: "opened"
-        case .pickerDidDismiss: "closed"
-        case .invalidated: "session ended"
-        default: "event \(kind.rawValue)"
+    private func handle(_ event: PickerEvent) {
+        note(event.text)
+        switch event {
+        case .ready: ready = true
+        case .opened:
+            opened = true
+            say(.working, "Choose your ring in Apple’s window.")
+        case .added(let id):
+            opened = true
+            picked = id
+        case .closed: finish(picked.map(Result.success) ?? .failure(Failure.cancelled))
+        case .removed(let id):
+            if let id, RingSync.savedPeripheralID == id { RingSync.shared.forgetPeripheral() }
+        case .ended:
+            source = nil
+            ready = false
+            finish(.failure(Failure.failed("iOS closed the ring picker.")))
+        case .other: break
         }
     }
 
@@ -115,49 +228,61 @@ private final class PickerSession {
         waiting = nil
         c?.resume(with: result)
     }
+}
 
-    func choose(replacing: Bool) async throws -> UUID {
-        guard waiting == nil else { throw RingPicker.Failure.failed("it is already open") }
-        for _ in 0..<50 where !ready && !broken { try await Task.sleep(nanoseconds: 100_000_000) }
-        guard ready, !broken else { throw RingPicker.Failure.failed("iOS didn’t start it") }
-        if replacing {
-            for old in session.accessories { try await session.removeAccessory(old) }
-        } else if let known = session.accessories.compactMap(\.bluetoothIdentifier).first {
-            return known
+@available(iOS 18, *)
+@MainActor
+private final class ApplePicker: PickerSource {
+    private let session = ASAccessorySession()
+
+    var known: [UUID] { session.accessories.compactMap(\.bluetoothIdentifier) }
+
+    func activate(_ handler: @escaping @MainActor (PickerEvent) -> Void) {
+        session.activate(on: .main) { event in
+            let id = event.accessory?.bluetoothIdentifier
+            let mapped: PickerEvent = switch event.eventType {
+            case .activated: .ready
+            case .pickerDidPresent: .opened
+            case .pickerDidDismiss: .closed
+            case .accessoryAdded: .added(id)
+            case .accessoryRemoved: .removed(id)
+            case .invalidated: .ended
+            default: .other("event \(event.eventType.rawValue)")
+            }
+            MainActor.assumeIsolated { handler(mapped) }
         }
-        let look = ASDiscoveryDescriptor()
-        look.bluetoothServiceUUID = RingUUID.service
-        let image = RingPicker.productImage()
-        // Tried once. A hand-over that fails must not stand in the way of searching.
-        if !replacing, let earlier = RingPicker.earlierRing() {
-            UserDefaults.standard.set(true, forKey: "ring.picker.handover.tried")
-            let known = ASMigrationDisplayItem(name: "Oura Ring", productImage: image, descriptor: look)
-            known.peripheralIdentifier = earlier
-            RingPicker.note("handing over the ring found earlier")
-            do { return try await show(known) } catch { RingPicker.note("hand-over failed: \(error.localizedDescription)") }
-            guard !broken else { throw RingPicker.Failure.failed("the session ended") }
-        }
-        RingPicker.note("searching")
-        return try await show(ASPickerDisplayItem(name: "Oura Ring", productImage: image, descriptor: look))
     }
 
-    private func show(_ item: ASPickerDisplayItem) async throws -> UUID {
-        picked = nil
-        attempt += 1
-        return try await withCheckedThrowingContinuation { c in
-            waiting = c
-            // A hand-over has no list to choose from, so it should never keep anyone waiting.
-            if item is ASMigrationDisplayItem {
-                let mine = attempt
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 60_000_000_000)
-                    if attempt == mine { finish(.failure(RingPicker.Failure.failed("no answer"))) }
+    func show(_ done: @escaping @MainActor (Error?) -> Void) {
+        let look = ASDiscoveryDescriptor()
+        look.bluetoothServiceUUID = RingUUID.service
+        let item = ASPickerDisplayItem(name: "Oura Ring", productImage: RingPicker.productImage(), descriptor: look)
+        session.showPicker(for: [item]) { error in
+            Task { @MainActor in done(error) }
+        }
+    }
+
+    func forgetAll() async {
+        for old in session.accessories { try? await session.removeAccessory(old) }
+    }
+
+    func close() { session.invalidate() }
+}
+
+/// What the picker is doing, shown right where it was started.
+struct PickerStatusView: View {
+    @ObservedObject var flow: PickerFlow
+    var body: some View {
+        if let s = flow.status {
+            HStack(spacing: 10) {
+                switch s.kind {
+                case .working: ProgressView()
+                case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                case .failed: Image(systemName: "xmark.octagon.fill").foregroundStyle(Obs.bad)
                 }
+                Text(s.text).font(.footnote).foregroundStyle(Obs.ink)
             }
-            session.showPicker(for: [item]) { [weak self] error in
-                guard let error else { return }   // success arrives as events
-                Task { @MainActor in self?.finish(.failure(RingPicker.Failure.failed(error.localizedDescription))) }
-            }
+            .accessibilityElement(children: .combine)
         }
     }
 }

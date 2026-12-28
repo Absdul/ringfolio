@@ -3,6 +3,7 @@ import SwiftUI
 /// Phase 1: proves what this install can do before the ring is touched.
 struct CapabilityView: View {
     @ObservedObject private var log = ProbeLog.shared
+    @ObservedObject private var picker = RingPicker.flow
     @Environment(\.scenePhase) private var phase
     @State private var testingHealth = false
     var openDashboard: () -> Void
@@ -24,6 +25,8 @@ struct CapabilityView: View {
                         .disabled(testingHealth)
                     Button { LockedProbe.shared.arm() } label: { step(2, "Test while locked", "Tap, then lock the phone straight away for 40 seconds.") }
                     Button { BluetoothProbe.shared.scan() } label: { step(3, "Find my ring", "Bluetooth only. Nothing is sent to it.") }
+                        .disabled(picker.status?.kind == .working)
+                    PickerStatusView(flow: picker)
                     Button { BluetoothProbe.shared.armWake() } label: { step(4, "Test background wake-up", "Move the ring away for a few minutes, then back.") }
                     Button { BluetoothProbe.shared.armRelaunch() } label: { step(5, "Test after swiping away", "Follow the instructions that appear under Results.") }
                     Button { MotionProbe.run() } label: { step(6, "Check motion history", "Optional.") }

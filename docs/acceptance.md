@@ -30,7 +30,7 @@ Added with build 3, because Apple's accessory picker replaces ordinary scanning:
 
 | Check | How | Result |
 |---|---|---|
-| Ring can be chosen in Apple's picker | On the phone: Find my ring | **Failed on build 4**: company ID not declared. Fixed in build 5, not run |
+| Ring can be chosen in Apple's picker | On the phone: Find my ring | **Failed on build 4** (company ID not declared) and **build 5** (no window opened). Build 6 not run |
 | The chosen ring accepts a connection | On the phone: runs after Find my ring | Not run |
 | Background wake-up still works after that | On the phone: Test background wake-up | Not run |
 | iOS restarts the app after it is swiped away | On the phone: Test after swiping away | Not run |
@@ -53,6 +53,7 @@ Added with build 3, because Apple's accessory picker replaces ordinary scanning:
 | A restore never replaces a newer ring key | `BackgroundAndBackupTests` |
 | Automatic copies can be restored, and old ones are pruned | `BackgroundAndBackupTests` |
 | Nothing automatic opens the ring picker | `BackgroundAndBackupTests` |
+| A picker that never starts, never opens or is blocked ends with an explanation | `PickerFlowTests` |
 | Re-signing refuses a lost HealthKit permission, a changed app ID or an older build | `tools/resign` tests |
 
 Not provable before pairing: background sync with the real ring, and anything about which

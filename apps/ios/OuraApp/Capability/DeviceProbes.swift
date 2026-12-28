@@ -63,6 +63,7 @@ final class LockedProbe {
 final class BluetoothProbe: NSObject, CBCentralManagerDelegate {
     static let shared = BluetoothProbe()
     private var checkingLink = false
+    private var chooseAgain = false
     private static let restoreID = "io.github.ringfolio.probe"
     /// A ring found by scanning is not usable once the picker is required, so it has its own key.
     private static let peripheralKey = RingPicker.isRequired ? "capability.ble.picked" : "capability.ble.peripheral"
@@ -105,14 +106,27 @@ final class BluetoothProbe: NSObject, CBCentralManagerDelegate {
     }
 
     /// Being chosen is not proof that the app can use the ring, so connect once and let go.
-    private func checkLink() {
+    @MainActor private func checkLink() {
         checkingLink = true
         ProbeLog.shared.set("45-link", "Connects to the chosen ring", .waiting, "Connecting… keep the ring close.")
+        RingPicker.flow.say(.working, "Ring chosen. Checking that it connects, up to 60 seconds…")
         start()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
-            guard let self, self.checkingLink else { return }
+        Task { @MainActor [weak self] in
+            for _ in 0..<120 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self else { return }
+                if !self.checkingLink {
+                    let ok = ProbeLog.shared.results["45-link"]?.state == .pass
+                    RingPicker.flow.say(ok ? .done : .failed, ok ? "Ring chosen and connected." : "The connection check was stopped.")
+                    return
+                }
+            }
+            guard let self else { return }
             self.disarm()
+            // Next time, choose again rather than reuse a ring that never answered.
+            self.chooseAgain = true
             ProbeLog.shared.set("45-link", "Connects to the chosen ring", .fail, "No connection within 60 seconds.")
+            RingPicker.flow.say(.failed, "The ring was chosen but didn’t connect within 60 seconds. Tap Find my ring to choose it again.")
         }
     }
 
@@ -125,10 +139,11 @@ final class BluetoothProbe: NSObject, CBCentralManagerDelegate {
     /// the app already holds a Bluetooth manager.
     private func pick() {
         letGo()
-        ProbeLog.shared.set("40-ble", "Finds your ring", .waiting, "Choose your ring in Apple’s picker. Keep it on its charger.")
+        ProbeLog.shared.set("40-ble", "Finds your ring", .waiting, "Opening Apple’s picker. Keep the ring on its charger.")
         Task { @MainActor in
             do {
-                let id = try await RingPicker.choose()
+                let id = try await RingPicker.choose(replacing: self.chooseAgain)
+                self.chooseAgain = false
                 UserDefaults.standard.set(id.uuidString, forKey: Self.peripheralKey)
                 ProbeLog.shared.set("40-ble", "Finds your ring", .pass, "Chosen in Apple’s picker. Nothing was sent to it.")
                 self.checkLink()
