@@ -30,7 +30,8 @@ Added with build 3, because Apple's accessory picker replaces ordinary scanning:
 
 | Check | How | Result |
 |---|---|---|
-| Ring can be chosen in Apple's picker | On the phone: Find my ring | Not run |
+| Ring can be chosen in Apple's picker | On the phone: Find my ring | **Failed on build 4**: company ID not declared. Fixed in build 5, not run |
+| The chosen ring accepts a connection | On the phone: runs after Find my ring | Not run |
 | Background wake-up still works after that | On the phone: Test background wake-up | Not run |
 | iOS restarts the app after it is swiped away | On the phone: Test after swiping away | Not run |
 

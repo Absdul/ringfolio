@@ -62,6 +62,7 @@ final class LockedProbe {
 /// Sends nothing: no pairing, no key, no commands, no characteristic reads.
 final class BluetoothProbe: NSObject, CBCentralManagerDelegate {
     static let shared = BluetoothProbe()
+    private var checkingLink = false
     private static let restoreID = "io.github.ringfolio.probe"
     /// A ring found by scanning is not usable once the picker is required, so it has its own key.
     private static let peripheralKey = RingPicker.isRequired ? "capability.ble.picked" : "capability.ble.peripheral"
@@ -103,6 +104,18 @@ final class BluetoothProbe: NSObject, CBCentralManagerDelegate {
         }
     }
 
+    /// Being chosen is not proof that the app can use the ring, so connect once and let go.
+    private func checkLink() {
+        checkingLink = true
+        ProbeLog.shared.set("45-link", "Connects to the chosen ring", .waiting, "Connecting… keep the ring close.")
+        start()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+            guard let self, self.checkingLink else { return }
+            self.disarm()
+            ProbeLog.shared.set("45-link", "Connects to the chosen ring", .fail, "No connection within 60 seconds.")
+        }
+    }
+
     func letGo() {
         disarm()
         central = nil
@@ -118,6 +131,7 @@ final class BluetoothProbe: NSObject, CBCentralManagerDelegate {
                 let id = try await RingPicker.choose()
                 UserDefaults.standard.set(id.uuidString, forKey: Self.peripheralKey)
                 ProbeLog.shared.set("40-ble", "Finds your ring", .pass, "Chosen in Apple’s picker. Nothing was sent to it.")
+                self.checkLink()
             } catch {
                 ProbeLog.shared.set("40-ble", "Finds your ring", .fail, error.localizedDescription)
             }
@@ -144,6 +158,7 @@ final class BluetoothProbe: NSObject, CBCentralManagerDelegate {
 
     func disarm() {
         armed = false
+        checkingLink = false
         if let target { central?.cancelPeripheralConnection(target) }
         target = nil
     }
@@ -157,7 +172,7 @@ final class BluetoothProbe: NSObject, CBCentralManagerDelegate {
             }
             central.scanForPeripherals(withServices: [RingUUID.service], options: nil)
         }
-        if armed, target == nil,
+        if armed || checkingLink, target == nil,
            let id = UserDefaults.standard.string(forKey: Self.peripheralKey).flatMap(UUID.init(uuidString:)),
            let known = central.retrievePeripherals(withIdentifiers: [id]).first {
             target = known
@@ -192,7 +207,7 @@ final class BluetoothProbe: NSObject, CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         switch central.state {
         case .poweredOn:
-            if armed, let target, target.state != .connected { central.connect(target, options: nil) }
+            if armed || checkingLink, let target, target.state != .connected { central.connect(target, options: nil) }
             act()
         case .unauthorized:
             ProbeLog.shared.set("40-ble", "Finds your ring", .fail, "Bluetooth permission is off for this app.")
@@ -211,6 +226,11 @@ final class BluetoothProbe: NSObject, CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
         let state = UIApplication.shared.applicationState
         connectedAt = Date()
+        if checkingLink {
+            checkingLink = false
+            ProbeLog.shared.set("45-link", "Connects to the chosen ring", .pass, "Connected, then let go. Nothing was sent to it.")
+            if !armed { disarm() }
+        }
         note("ring connected, app \(state == .active ? "open" : "in background")")
         if state != .active {
             ProbeLog.shared.set("41-wake", "Wakes for your ring", .pass, "iOS ran the app in the background when the ring connected.")

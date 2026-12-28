@@ -166,7 +166,20 @@ final class BackgroundAndBackupTests: XCTestCase {
         let info = try XCTUnwrap(Bundle.main.infoDictionary)
         XCTAssertEqual(info["NSAccessorySetupKitSupports"] as? [String], ["Bluetooth"])
         XCTAssertEqual(info["NSAccessorySetupBluetoothServices"] as? [String], [RingUUID.service.uuidString])
+        // The ring's advert carries this too; without it the picker finds nothing.
+        XCTAssertEqual(info["NSAccessorySetupBluetoothCompanyIdentifiers"] as? [String], ["0x02B2"])
         XCTAssertGreaterThan(RingPicker.productImage().size.width, 0)
+    }
+
+    func testARingFoundEarlierIsHandedOverOnce() throws {
+        let d = try XCTUnwrap(UserDefaults(suiteName: "picker-test"))
+        defer { d.removePersistentDomain(forName: "picker-test") }
+        XCTAssertNil(RingPicker.earlierRing(d))
+        let id = UUID()
+        d.set(id.uuidString, forKey: "capability.ble.peripheral")
+        XCTAssertEqual(RingPicker.earlierRing(d), id)
+        d.set(true, forKey: "ring.picker.handover.tried")
+        XCTAssertNil(RingPicker.earlierRing(d))
     }
 
     /// Without a chosen ring, nothing automatic may open the picker or start Bluetooth.
