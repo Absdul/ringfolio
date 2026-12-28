@@ -35,6 +35,14 @@
 		<string>io.github.ringfolio.refresh</string>
 		<string>io.github.ringfolio.processing</string>
 	</array>
+	<key>NSAccessorySetupKitSupports</key>
+	<array>
+		<string>Bluetooth</string>
+	</array>
+	<key>NSAccessorySetupBluetoothServices</key>
+	<array>
+		<string>98ED0001-A541-11E4-B6A0-0002A5D5C51B</string>
+	</array>
 	<key>NSMotionUsageDescription</key>
 	<string>Ringfolio can use this iPhone's motion history to recognise walks, runs, rides and driving. It is optional and stays on this iPhone.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>

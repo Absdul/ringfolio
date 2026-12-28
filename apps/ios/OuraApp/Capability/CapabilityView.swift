@@ -25,7 +25,8 @@ struct CapabilityView: View {
                     Button { LockedProbe.shared.arm() } label: { step(2, "Test while locked", "Tap, then lock the phone straight away for 40 seconds.") }
                     Button { BluetoothProbe.shared.scan() } label: { step(3, "Find my ring", "Bluetooth only. Nothing is sent to it.") }
                     Button { BluetoothProbe.shared.armWake() } label: { step(4, "Test background wake-up", "Move the ring away for a few minutes, then back.") }
-                    Button { MotionProbe.run() } label: { step(5, "Check motion history", "Optional.") }
+                    Button { BluetoothProbe.shared.armRelaunch() } label: { step(5, "Test after swiping away", "Follow the instructions that appear under Results.") }
+                    Button { MotionProbe.run() } label: { step(6, "Check motion history", "Optional.") }
                 }
                 Section("Results") {
                     if results.isEmpty { Text("Nothing tested yet.").foregroundStyle(Obs.muted) }

@@ -174,7 +174,7 @@ struct ProfileSettingsView: View {
                     Text("Adds sleep, heart rate, breathing, blood oxygen, workouts, and estimated steps, distance and energy automatically. Skin temperature stays in Ringfolio because Health has no matching type apps can write. Nothing leaves this iPhone.")
                 }
 
-                BackupSection()
+                BackupSection(onRestored: onSaved)
             }
             .scrollContentBackground(.hidden)
             .background(Obs.canvas.ignoresSafeArea())
@@ -198,6 +198,8 @@ struct ProfileSettingsView: View {
 
 /// Passphrase-locked backup and restore, including the ring key.
 struct BackupSection: View {
+    var onRestored: () -> Void = {}
+    @State private var copies: [String] = []
     @State private var passphrase = ""
     @State private var working = false
     @State private var message: String?
@@ -215,6 +217,14 @@ struct BackupSection: View {
             if let file { ShareLink("Save backup", item: file) }
             Button("Restore from backup") { choosing = true }
                 .disabled(working || passphrase.count < Backup.minimumPassphrase)
+            if !copies.isEmpty {
+                Menu("Go back to an automatic copy") {
+                    ForEach(copies, id: \.self) { name in
+                        Button(Self.title(name)) { restore { try Backup.restoreSnapshot(name) } }
+                    }
+                }
+                .disabled(working)
+            }
             if working { ProgressView() }
             if let message { Text(message).font(.footnote).foregroundStyle(Obs.ink2) }
         } header: {
@@ -225,16 +235,32 @@ struct BackupSection: View {
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.data]) { result in
             guard case .success(let url) = result else { return }
             let secret = passphrase
-            perform {
-                guard !RingSync.shared.busy else { throw Backup.Failure("Wait for the sync to finish, then try again.") }
-                await WorkGate.shared.acquire()
-                defer { Task { await WorkGate.shared.release() } }
-                return try await Task.detached {
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    return try Backup.restore(Backup.open(Data(contentsOf: url), passphrase: secret))
-                }.value
+            restore {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                return try Backup.restore(Backup.open(Data(contentsOf: url), passphrase: secret))
             }
+        }
+        .onAppear { copies = Backup.snapshots() }
+    }
+
+    static func title(_ name: String) -> String {
+        let parts = name.split(separator: "-", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else { return name }
+        if parts[0] == "upgrade" { return "Before version \(parts[1])" }
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyyMMdd"
+        return f.date(from: parts[1])?.formatted(date: .abbreviated, time: .omitted) ?? parts[1]
+    }
+
+    /// Waits for syncing and analysis to let go of the files before replacing them.
+    private func restore(_ body: @escaping @Sendable () throws -> String) {
+        perform {
+            guard !RingSync.shared.busy else { throw Backup.Failure("Wait for the sync to finish, then try again.") }
+            await WorkGate.shared.acquire()
+            defer { Task { await WorkGate.shared.release() } }
+            let text = try await Task.detached { try body() }.value
+            onRestored()
+            return text
         }
     }
 

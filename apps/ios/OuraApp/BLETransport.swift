@@ -183,7 +183,10 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
               let known = central.retrievePeripherals(withIdentifiers: [id]).first else {
             return finishConnect(.failure(BLEError.notFound))
         }
-        lock.lock(); stage = "reconnecting to the known ring"; lock.unlock()
+        lock.lock()
+        stage = "reconnecting to the known ring"
+        _connectedPeripheralID = id
+        lock.unlock()
         peripheral = known
         known.delegate = self
         central.connect(known, options: nil)

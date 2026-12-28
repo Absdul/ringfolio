@@ -63,7 +63,8 @@ final class LockedProbe {
 final class BluetoothProbe: NSObject, CBCentralManagerDelegate {
     static let shared = BluetoothProbe()
     private static let restoreID = "io.github.ringfolio.probe"
-    private static let peripheralKey = "capability.ble.peripheral"
+    /// A ring found by scanning is not usable once the picker is required, so it has its own key.
+    private static let peripheralKey = RingPicker.isRequired ? "capability.ble.picked" : "capability.ble.peripheral"
     private static let armedKey = "capability.ble.wake"
     private var central: CBCentralManager?
     private var target: CBPeripheral?
@@ -75,7 +76,11 @@ final class BluetoothProbe: NSObject, CBCentralManagerDelegate {
     }
 
     /// Called at every launch: restoration only works if the same central is recreated then.
-    func resumeAtLaunch() { if armed { start() } }
+    func resumeAtLaunch() {
+        guard armed else { return }
+        guard UserDefaults.standard.string(forKey: Self.peripheralKey) != nil else { armed = false; return }
+        start()
+    }
 
     private func start() {
         if central == nil {
@@ -85,6 +90,7 @@ final class BluetoothProbe: NSObject, CBCentralManagerDelegate {
     }
 
     func scan() {
+        guard !RingPicker.isRequired else { pick(); return }
         wantsScan = true
         ProbeLog.shared.set("40-ble", "Finds your ring", .waiting, "Looking… keep the ring close, ideally on its charger.")
         start()
@@ -95,6 +101,35 @@ final class BluetoothProbe: NSObject, CBCentralManagerDelegate {
             ProbeLog.shared.set("40-ble", "Finds your ring", .fail,
                                 "Not seen in 30 seconds. Put the ring on its charger beside the phone and try again.")
         }
+    }
+
+    func letGo() {
+        disarm()
+        central = nil
+    }
+
+    /// iOS 18 and later: the ring is found by Apple's picker, which refuses to open while
+    /// the app already holds a Bluetooth manager.
+    private func pick() {
+        letGo()
+        ProbeLog.shared.set("40-ble", "Finds your ring", .waiting, "Choose your ring in Apple’s picker. Keep it on its charger.")
+        Task { @MainActor in
+            do {
+                let id = try await RingPicker.choose()
+                UserDefaults.standard.set(id.uuidString, forKey: Self.peripheralKey)
+                ProbeLog.shared.set("40-ble", "Finds your ring", .pass, "Chosen in Apple’s picker. Nothing was sent to it.")
+            } catch {
+                ProbeLog.shared.set("40-ble", "Finds your ring", .fail, error.localizedDescription)
+            }
+        }
+    }
+
+    /// After a swipe-away only a relaunch by iOS counts, never the person opening the app.
+    func armRelaunch() {
+        armWake()
+        guard armed else { return }
+        ProbeLog.shared.set("43-relaunch", "Restarts after a swipe-away", .waiting,
+                            "Take the ring out of range, swipe the app away, wait 2 minutes, then bring the ring back. Wait 2 more minutes before opening the app.")
     }
 
     func armWake() {
@@ -143,7 +178,15 @@ final class BluetoothProbe: NSObject, CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
         target = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral])?.first
-        note("iOS relaunched the app for Bluetooth")
+        note("Bluetooth state restored")
+        // iOS also restores state when the person opens the app, so wait to see whether it
+        // comes to the front.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard UIApplication.shared.applicationState == .background else { return }
+            self?.note("iOS started the app for the ring")
+            guard ProbeLog.shared.results["43-relaunch"]?.state == .waiting else { return }
+            ProbeLog.shared.set("43-relaunch", "Restarts after a swipe-away", .pass, "iOS started the app again when the ring returned.")
+        }
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {

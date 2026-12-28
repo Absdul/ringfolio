@@ -62,3 +62,7 @@ tools/oura_tokens.txt
 *.mobileprovision
 *.db-wal
 *.db-shm
+
+# Local leftovers
+.DS_Store
+/tools/resign/target/

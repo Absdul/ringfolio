@@ -1,0 +1,25 @@
+[package]
+name = "ringfolio-resign"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Keeps a free-signed Ringfolio install from expiring"
+
+# Stands alone: the app's own workspace never needs these dependencies.
+[workspace]
+
+[dependencies]
+# Pinned: this exact version was shown to keep HealthKit with a free Apple ID.
+isideload = "=1.0.2"
+idevice = { version = "0.1.68", default-features = false, features = ["usbmuxd", "ring", "installation_proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rootcause = "0.13.0"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time"] }
+plist = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rpassword = "7"
+
+[profile.release]
+strip = true

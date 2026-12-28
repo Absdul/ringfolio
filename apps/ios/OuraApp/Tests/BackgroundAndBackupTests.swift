@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import OuraApp
 
@@ -44,5 +45,124 @@ final class BackgroundAndBackupTests: XCTestCase {
         XCTAssertNil(s.scores?.readiness?.score)
         let restored = try JSONDecoder().decode(Summary.self, from: JSONEncoder().encode(s))
         XCTAssertEqual(restored.detected, s.detected)
+    }
+
+    // MARK: whole backup and restore, with made-up data
+
+    private func sql(_ statement: String, at url: URL = DB.url) throws -> [String] {
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        var out: [String] = []
+        let ok = withUnsafeMutablePointer(to: &out) { p in
+            sqlite3_exec(db, statement, { ctx, n, values, _ in
+                if n > 0, let v = values?[0] { ctx!.assumingMemoryBound(to: [String].self).pointee.append(String(cString: v)) }
+                return 0
+            }, p, nil)
+        }
+        guard ok == SQLITE_OK else { throw Backup.Failure(String(cString: sqlite3_errmsg(db))) }
+        return out
+    }
+    private var home: URL { DB.url.deletingLastPathComponent() }
+    private func wipe() {
+        for f in ["oura.db", "oura.db-wal", "oura.db-shm", "workouts.json", "profile.json", "before-restore", "Backups"] {
+            try? FileManager.default.removeItem(at: home.appendingPathComponent(f))
+        }
+        UserDefaults.standard.removeObject(forKey: "ring.serial")
+    }
+    private func write(_ name: String, _ text: String) throws { try Data(text.utf8).write(to: home.appendingPathComponent(name)) }
+    private func read(_ name: String) -> String? {
+        (try? Data(contentsOf: home.appendingPathComponent(name))).map { String(decoding: $0, as: UTF8.self) }
+    }
+    /// Swaps in a stand-in for the Keychain and starts from an empty app.
+    private func sandbox(key: String?) -> () -> String? {
+        final class Box { var key: String?; init(_ k: String?) { key = k } }
+        let box = Box(key)
+        Backup.keys = .init(load: { box.key }, save: { box.key = $0; return true })
+        wipe()
+        addTeardownBlock { [self] in wipe(); Backup.keys = .keychain }
+        return { box.key }
+    }
+    private let madeUpKey = String(repeating: "5c", count: 16)
+
+    func testBackupRebuildsEverythingOnANewPhone() throws {
+        _ = sandbox(key: madeUpKey)
+        _ = try sql("PRAGMA journal_mode=WAL; CREATE TABLE t(v TEXT); INSERT INTO t VALUES('first'),('second')")
+        try write("workouts.json", "decisions"); try write("profile.json", "profile")
+        UserDefaults.standard.set("SIM-1", forKey: "ring.serial")
+        let file = try Backup.export(passphrase: "correct horse")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let data = try Data(contentsOf: file)
+        for secret in [madeUpKey, "decisions", "first"] { XCTAssertNil(data.range(of: Data(secret.utf8))) }
+
+        let key = sandbox(key: nil)   // a new phone: nothing here
+        XCTAssertFalse(FileManager.default.fileExists(atPath: DB.url.path))
+        let text = try Backup.restore(Backup.open(data, passphrase: "correct horse"))
+        XCTAssertTrue(text.hasPrefix("Restored"))
+        XCTAssertEqual(try sql("SELECT v FROM t ORDER BY v"), ["first", "second"])
+        XCTAssertEqual(read("workouts.json"), "decisions")
+        XCTAssertEqual(read("profile.json"), "profile")
+        XCTAssertEqual(key(), madeUpKey)
+        XCTAssertEqual(UserDefaults.standard.string(forKey: "ring.serial"), "SIM-1")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent("restore-candidate.db").path))
+    }
+
+    func testRestoreNeverReplacesANewerRingKey() throws {
+        _ = sandbox(key: madeUpKey)
+        _ = try sql("CREATE TABLE t(v TEXT)")
+        let file = try Backup.export(passphrase: "correct horse")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let newer = String(repeating: "77", count: 16), key = sandbox(key: newer)
+        let text = try Backup.restore(Backup.open(Data(contentsOf: file), passphrase: "correct horse"))
+        XCTAssertEqual(key(), newer)
+        XCTAssertTrue(text.contains("kept its current ring key"))
+    }
+
+    func testAnInterruptedRestorePutsEverythingBack() throws {
+        _ = sandbox(key: nil)
+        _ = try sql("CREATE TABLE t(v TEXT); INSERT INTO t VALUES('current')")
+        try write("workouts.json", "current")
+        let other = home.appendingPathComponent("other.db")
+        defer { try? FileManager.default.removeItem(at: other) }
+        _ = try sql("CREATE TABLE t(v TEXT); INSERT INTO t VALUES('incoming')", at: other)
+        // the second file cannot be written, after the database has already been swapped
+        XCTAssertThrowsError(try Backup.install(other, companions: ["missing-folder/x.json": Data("x".utf8)]))
+        XCTAssertEqual(try sql("SELECT v FROM t"), ["current"])
+        XCTAssertEqual(read("workouts.json"), "current")
+    }
+
+    func testAutomaticCopiesCanBeRestoredAndOldOnesAreRemoved() throws {
+        _ = sandbox(key: nil)
+        _ = try sql("PRAGMA journal_mode=WAL; CREATE TABLE t(v TEXT); INSERT INTO t VALUES('before')")
+        try write("workouts.json", "before")
+        XCTAssertTrue(Backup.snapshot("upgrade-2", keep: 2))
+        _ = try sql("UPDATE t SET v='after'")
+        try write("workouts.json", "after")
+        for day in ["20261201", "20261202", "20261203", "20261204"] { XCTAssertTrue(Backup.snapshot("daily-\(day)", keep: 3)) }
+        XCTAssertEqual(Backup.snapshots(), ["upgrade-2", "daily-20261204", "daily-20261203", "daily-20261202"])
+        XCTAssertTrue(try Backup.restoreSnapshot("upgrade-2").hasPrefix("Restored"))
+        XCTAssertEqual(try sql("SELECT v FROM t"), ["before"])
+        XCTAssertEqual(read("workouts.json"), "before")
+        XCTAssertTrue(Backup.snapshots().contains("upgrade-2"))
+        XCTAssertThrowsError(try Backup.restoreSnapshot("no-such-copy"))
+        XCTAssertEqual(try sql("SELECT v FROM t"), ["before"])
+    }
+
+    // MARK: Apple's accessory picker
+
+    /// iOS ends the app if the picker asks for a service Info.plist does not list.
+    @MainActor func testPickerServiceIsDeclared() throws {
+        let info = try XCTUnwrap(Bundle.main.infoDictionary)
+        XCTAssertEqual(info["NSAccessorySetupKitSupports"] as? [String], ["Bluetooth"])
+        XCTAssertEqual(info["NSAccessorySetupBluetoothServices"] as? [String], [RingUUID.service.uuidString])
+        XCTAssertGreaterThan(RingPicker.productImage().size.width, 0)
+    }
+
+    /// Without a chosen ring, nothing automatic may open the picker or start Bluetooth.
+    @MainActor func testAutomaticSyncNeverOpensThePicker() async {
+        RingSync.shared.forgetPeripheral()
+        let report = await RingSync.shared.run(keyHex: madeUpKey, maxAttempts: 1, source: "automatic")
+        XCTAssertNil(report)
+        XCTAssertFalse(RingSync.shared.busy)
     }
 }

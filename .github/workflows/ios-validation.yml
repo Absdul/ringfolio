@@ -41,6 +41,15 @@ jobs:
           node tools/test_sleep_charts.cjs
           npm install --prefix /tmp/oura-dom-check jsdom@26 --no-audit --no-fund
           NODE_PATH=/tmp/oura-dom-check/node_modules node tools/test_day_view.cjs
+  # The Mac tool that renews the free signature. Its decisions are tested; signing itself
+  # needs an Apple account and a phone, so that is checked by hand.
+  resign:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+        working-directory: tools/resign
   simulator:
     runs-on: macos-15
     timeout-minutes: 60

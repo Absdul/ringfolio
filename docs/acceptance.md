@@ -5,18 +5,31 @@ Outcomes only. Never record health values, serial numbers, keys or account detai
 
 ## Phase 1: signing and Apple Health (ring untouched)
 
+Phone results are from the owner's iPhone on iOS 27.0.1, build 1, free Apple ID, on 2026-12-27.
+
 | Check | How | Result |
 |---|---|---|
-| App builds for iPhone without an Apple account | Build IPA workflow | Passed |
-| Package asks for HealthKit | Build IPA workflow, and inspected by hand | Passed |
-| Pairing and factory reset are compiled out | Automated (`CapabilityTests`) | Pending first run |
-| Signing keeps the HealthKit permission | On the phone: Signing | |
-| Each Health type saves, corrects, ignores an old version, deletes | On the phone: Test Apple Health | |
-| Key, database and Health work while locked | On the phone: Test while locked | |
-| Data survives an update installed over the app | On the phone: Data survives updates | |
-| Data survives an automatic re-sign | On the phone, after Sideloadly refreshes | |
-| Ring is visible | On the phone: Find my ring | |
-| iOS wakes the app for the ring | On the phone: Test background wake-up | |
+| App builds for iPhone without an Apple account | Build IPA workflow | Passed, builds 1 and 2 |
+| Package asks for HealthKit | Build IPA workflow, and inspected by hand | Passed, builds 1 and 2 |
+| Pairing and factory reset are compiled out | Automated (`CapabilityTests`) | Passed, builds 1 and 2 |
+| Signing keeps the HealthKit permission: Sideloadly | On the phone | **Failed**: permission dropped |
+| Signing keeps the HealthKit permission: iloader 2.4.8 | On the phone | **Passed** |
+| All 12 Health types save, correct, ignore an old version, delete | On the phone | Passed |
+| Key, database and Health work while locked | On the phone | Passed |
+| Data survives a re-sign of the same build | On the phone | Passed |
+| Data survives an update to a newer build | On the phone, build 2 over build 1 | Not run |
+| Data and HealthKit survive an unattended re-sign | On the phone, `tools/resign` | Not run |
+| Ring is visible, nothing sent to it | On the phone | Passed |
+| iOS wakes the app in the background for the ring | On the phone | Passed |
+| iPhone motion history (optional) | On the phone | Passed |
+
+Added with build 3, because Apple's accessory picker replaces ordinary scanning:
+
+| Check | How | Result |
+|---|---|---|
+| Ring can be chosen in Apple's picker | On the phone: Find my ring | Not run |
+| Background wake-up still works after that | On the phone: Test background wake-up | Not run |
+| iOS restarts the app after it is swiped away | On the phone: Test after swiping away | Not run |
 
 ## Phase 2: foundation (ring untouched)
 
@@ -31,7 +44,12 @@ Outcomes only. Never record health values, serial numbers, keys or account detai
 | An interrupted export finishes without duplicates | `HealthExportTests` |
 | Missing local data never deletes Health history | `HealthExportTests` |
 | Encrypted backup opens only with its passphrase | `BackgroundAndBackupTests` |
-| A failed restore changes nothing | `BackgroundAndBackupTests` |
+| A failed or interrupted restore puts everything back | `BackgroundAndBackupTests` |
+| A backup rebuilds data, decisions, profile and ring key on an empty app | `BackgroundAndBackupTests` |
+| A restore never replaces a newer ring key | `BackgroundAndBackupTests` |
+| Automatic copies can be restored, and old ones are pruned | `BackgroundAndBackupTests` |
+| Nothing automatic opens the ring picker | `BackgroundAndBackupTests` |
+| Re-signing refuses a lost HealthKit permission, a changed app ID or an older build | `tools/resign` tests |
 
 Not provable before pairing: background sync with the real ring, and anything about which
 sensors the ring records, how often, or what they cost in battery.

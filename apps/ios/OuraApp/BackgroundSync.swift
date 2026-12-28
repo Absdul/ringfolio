@@ -34,6 +34,13 @@ final class BackgroundSync: NSObject {
                                    options: [CBCentralManagerOptionRestoreIdentifierKey: Self.restoreID])
     }
 
+    /// Taken up again by `startIfPaired` after the next successful sync or launch.
+    func letGo() {
+        if let ring { central?.cancelPeripheralConnection(ring) }
+        ring = nil
+        central = nil
+    }
+
     /// Ask iOS to wake the app when the ring is reachable, no sooner than `delay`.
     private func arm(after delay: TimeInterval) {
         guard let central, central.state == .poweredOn, let id = RingSync.savedPeripheralID,

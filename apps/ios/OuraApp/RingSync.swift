@@ -508,6 +508,8 @@ final class RingSync: ObservableObject {
         UserDefaults.standard.set(id.uuidString, forKey: Self.preferredPeripheralKey)
     }
 
+    func forgetPeripheral() { UserDefaults.standard.removeObject(forKey: Self.preferredPeripheralKey) }
+
     /// Connect, wire the inbound-frame pump, and run a full sync into the writable DB.
     private func rememberSerial(_ serial: String) {
         guard !serial.isEmpty, serial != "unknown" else { return }
@@ -547,7 +549,7 @@ final class RingSync: ObservableObject {
         let t = BLETransport(nameContains: "Oura", preferredPeripheralID: preferredPeripheralID)
         transport = t
         do {
-            try await t.connect()
+            try await t.connect(direct: RingPicker.isRequired)
         } catch {
             dlog("reset", "BLE connect FAILED: \(error)")
             status = "couldn't connect (\(error)) — put the ring on its charger next to this iPhone"
@@ -609,10 +611,14 @@ final class RingSync: ObservableObject {
 
         dlog("pair", "start — scanning for a reset ring")
         status = "looking for a ring on its charger…"
-        let t = BLETransport(nameContains: "Oura")
+        if RingPicker.isRequired {
+            do { rememberPeripheral(try await RingPicker.choose(replacing: true)) }
+            catch { status = error.localizedDescription; return nil }
+        }
+        let t = BLETransport(nameContains: "Oura", preferredPeripheralID: RingPicker.isRequired ? preferredPeripheralID : nil)
         transport = t
         do {
-            try await t.connect()
+            try await t.connect(direct: RingPicker.isRequired)
         } catch {
             dlog("pair", "BLE connect FAILED: \(error)")
             if case BLEError.poweredOff = error {
@@ -690,6 +696,16 @@ final class RingSync: ObservableObject {
             session = nil
         }
 
+        // iOS shows this app no ring until one has been chosen in Apple's picker, and only a
+        // person asking for a sync should see that appear.
+        if RingPicker.isRequired, preferredPeripheralID == nil {
+            guard source == "manual" else { return nil }
+            do { rememberPeripheral(try await RingPicker.choose()) }
+            catch { status = error.localizedDescription; return nil }
+        }
+        let direct = direct || RingPicker.isRequired
+        let connectTimeout: TimeInterval = source == "background" ? 20 : 50
+
         // The drain checkpoints its cursor after every batch, so each retry RESUMES
         // where the link dropped rather than starting over — reconnect-and-retry is
         // safe and cheap. Retries cover both connect failures and mid-sync drops.
@@ -722,7 +738,7 @@ final class RingSync: ObservableObject {
                                  excludedPeripheralIDs: excludedPeripherals)
             transport = t
             do {
-                try await t.connect(timeout: direct ? 20 : 50, direct: direct)
+                try await t.connect(timeout: connectTimeout, direct: direct)
             } catch {
                 if paused { status = "Sync paused. Return to the app to resume."; return nil }
                 dlog("sync", "BLE connect FAILED: \(error)")
@@ -807,7 +823,8 @@ final class RingSync: ObservableObject {
                 pump = nil
                 t.disconnect() // release the (possibly half-dead) link before retrying
                 if Self.isAuthenticationFailure(error) {
-                    if let badID = t.connectedPeripheralID,
+                    // A ring chosen in the picker is the only one there is to try.
+                    if !direct, let badID = t.connectedPeripheralID,
                        excludedPeripherals.count < 2,
                        excludedPeripherals.insert(badID).inserted {
                         if badID == preferredPeripheralID {

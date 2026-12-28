@@ -14,6 +14,14 @@ enum Backup {
         var ringSerial: String?
     }
 
+    /// Where the ring key lives. Tests swap this so they never touch a real key.
+    struct KeyStore {
+        var load: () -> String?
+        var save: (String) -> Bool
+        static let keychain = KeyStore(load: { Keychain.loadKey() }, save: { Keychain.saveKey($0) })
+    }
+    static var keys = KeyStore.keychain
+
     private static let magic = Data("RINGFOLIO1".utf8)
     static let minimumPassphrase = 10
     /// Files beside the database that hold decisions and cannot be rebuilt from the ring.
@@ -75,12 +83,30 @@ enum Backup {
         return true
     }
 
+    static func snapshots() -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
+            .filter { !$0.hasSuffix(".partial") }.sorted().reversed()
+    }
+
+    /// Goes back to an automatic copy. The copy itself is kept.
+    static func restoreSnapshot(_ name: String) throws -> String {
+        let dir = directory.appendingPathComponent(name, isDirectory: true)
+        let staged = home.appendingPathComponent("restore-candidate.db")
+        defer { for s in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: staged.path + s) } }
+        try? FileManager.default.removeItem(at: staged)
+        try FileManager.default.copyItem(at: dir.appendingPathComponent("oura.db"), to: staged)
+        var files: [String: Data] = [:]
+        for f in companions { files[f] = try? Data(contentsOf: dir.appendingPathComponent(f)) }
+        try install(staged, companions: files)
+        return "Restored. The next sync continues where that copy stopped."
+    }
+
     // MARK: encrypted export
 
     static func export(passphrase: String) throws -> URL {
         let staging = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".db")
         defer { try? FileManager.default.removeItem(at: staging) }
-        var archive = Archive(ringKey: Keychain.loadKey(), ringSerial: UserDefaults.standard.string(forKey: "ring.serial"))
+        var archive = Archive(ringKey: keys.load(), ringSerial: UserDefaults.standard.string(forKey: "ring.serial"))
         if FileManager.default.fileExists(atPath: DB.url.path) {
             _ = try backupDatabase(dbPath: DB.url.path, destPath: staging.path)
             archive.files["oura.db"] = try Data(contentsOf: staging)
@@ -142,7 +168,7 @@ enum Backup {
         defer { for s in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: staged.path + s) } }
         try database.write(to: staged, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         try install(staged, companions: archive.files.filter { companions.contains($0.key) })
-        let kept = Keychain.loadKey() != nil && !adoptKey(archive)
+        let kept = keys.load() != nil && !adoptKey(archive)
         return kept ? "Restored. This iPhone kept its current ring key." : "Restored. The next sync continues where the backup stopped."
     }
 
@@ -150,8 +176,8 @@ enum Backup {
     /// one), so it is never replaced. Returns true if the stored key now matches the backup.
     private static func adoptKey(_ archive: Archive) -> Bool {
         guard let key = archive.ringKey else { return false }
-        if let current = Keychain.loadKey() { return current == key }
-        guard Keychain.saveKey(key) else { return false }
+        if let current = keys.load() { return current == key }
+        guard keys.save(key) else { return false }
         if let serial = archive.ringSerial { UserDefaults.standard.set(serial, forKey: "ring.serial") }
         return true
     }
