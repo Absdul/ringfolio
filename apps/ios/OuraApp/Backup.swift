@@ -118,6 +118,18 @@ enum Backup {
         return out
     }
 
+    /// Opens a finished backup again from where it was saved. Returns whether it holds the
+    /// ring key in use, and only then counts the key as backed up.
+    static func verify(_ url: URL, passphrase: String, defaults: UserDefaults = .standard) throws -> Bool {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let archive = try open(Data(contentsOf: url), passphrase: passphrase)
+        guard let key = keys.load() else { return false }
+        guard archive.ringKey == key else { throw Failure("That backup doesn’t contain your current ring key. Create a new one.") }
+        KeyBackup.markDone(key, defaults)
+        return true
+    }
+
     static func seal(_ archive: Archive, passphrase: String, rounds: UInt32 = 600_000) throws -> Data {
         guard passphrase.count >= minimumPassphrase else { throw Failure("Use at least \(minimumPassphrase) characters.") }
         let encoder = PropertyListEncoder(); encoder.outputFormat = .binary

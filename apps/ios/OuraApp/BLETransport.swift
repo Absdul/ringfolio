@@ -380,7 +380,8 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         closed = true
         // don't strand a caller awaiting a connect or write when the link drops.
         finishWrite(.failure(BLEError.disconnected))
-        finishConnect(.failure(BLEError.disconnected))
+        // Keep iOS's reason: "peer removed pairing information" needs a different fix.
+        finishConnect(.failure(error ?? BLEError.disconnected))
     }
 
     // ── CBPeripheralDelegate ──

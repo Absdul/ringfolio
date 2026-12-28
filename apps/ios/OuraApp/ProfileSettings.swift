@@ -199,6 +199,9 @@ struct ProfileSettingsView: View {
 /// Passphrase-locked backup and restore, including the ring key.
 struct BackupSection: View {
     var onRestored: () -> Void = {}
+    var onSaved: () -> Void = {}
+    @State private var repeated = ""
+    @State private var saving = false
     @State private var copies: [String] = []
     @State private var passphrase = ""
     @State private var working = false
@@ -209,12 +212,28 @@ struct BackupSection: View {
     var body: some View {
         Section {
             SecureField("Backup passphrase", text: $passphrase).textContentType(.newPassword)
+            SecureField("Repeat it to create a backup", text: $repeated).textContentType(.newPassword)
+            if !repeated.isEmpty, passphrase != repeated {
+                Text("The two passphrases don’t match.").font(.footnote).foregroundStyle(Obs.bad)
+            }
             Button("Create backup") {
                 let secret = passphrase
                 perform { file = try await Task.detached { try Backup.export(passphrase: secret) }.value; return "Backup ready. Choose where to keep it." }
             }
-            .disabled(working || passphrase.count < Backup.minimumPassphrase)
-            if let file { ShareLink("Save backup", item: file) }
+            .disabled(working || passphrase.count < Backup.minimumPassphrase || passphrase != repeated)
+            // Kept off the section, which already presents the restore picker.
+            .fileMover(isPresented: $saving, file: file) { result in
+                guard case .success(let url) = result else { return }
+                file = nil
+                let secret = passphrase
+                perform {
+                    let hasKey = try await Task.detached { try Backup.verify(url, passphrase: secret) }.value
+                    onSaved()
+                    return hasKey ? "Saved and checked. It opens with your passphrase and contains your ring key."
+                        : "Saved and checked. It opens with your passphrase. There is no ring key yet."
+                }
+            }
+            if file != nil { Button("Save backup") { saving = true }.disabled(working) }
             Button("Restore from backup") { choosing = true }
                 .disabled(working || passphrase.count < Backup.minimumPassphrase)
             if !copies.isEmpty {

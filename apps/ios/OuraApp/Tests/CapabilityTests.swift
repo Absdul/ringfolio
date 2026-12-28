@@ -3,10 +3,8 @@ import XCTest
 @testable import OuraApp
 
 final class CapabilityTests: XCTestCase {
-    @MainActor func testThisBuildCannotChangeTheRing() async {
-        XCTAssertFalse(RingSafety.ringSetupEnabled)
-        let key = await RingSync.shared.pair()
-        XCTAssertNil(key)
+    @MainActor func testThisBuildCannotEraseARing() async {
+        XCTAssertFalse(RingSafety.eraseEnabled)
         let wiped = await RingSync.shared.factoryReset(keyHex: String(repeating: "0", count: 32), confirmSerial: "X")
         XCTAssertFalse(wiped)
     }

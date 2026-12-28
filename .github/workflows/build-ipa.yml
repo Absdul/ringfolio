@@ -51,10 +51,9 @@ jobs:
           codesign --force --sign - --entitlements OuraApp.entitlements "$APP"
           codesign -d --entitlements - --xml "$APP" 2>/dev/null | grep -q com.apple.developer.healthkit \
             || { echo "::error::HealthKit entitlement missing from the package"; exit 1; }
-          # No build may be able to pair with or erase a ring before the owner approves it.
-          if grep -rn "RING_SETUP" project-ci.yml ../../../.github/workflows/ | grep -v build-ipa.yml; then
-            echo "::error::RING_SETUP must stay off"; exit 1
-          fi
+          # Pairing is approved. Erasing a ring from this app is not.
+          grep -q "static let eraseEnabled = false" RingSafety.swift \
+            || { echo "::error::eraseEnabled must stay off"; exit 1; }
           (cd build && zip -qry Ringfolio.ipa Payload)
       - uses: actions/upload-artifact@v4
         with:

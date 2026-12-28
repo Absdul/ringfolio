@@ -61,6 +61,8 @@ targets:
       - path: HealthExport.swift
       - path: RingSafety.swift
       - path: RingPicker.swift
+      - path: RingKey.swift
+      - path: PairingGuide.swift
       - path: AppLifecycle.swift
       - path: BackgroundSync.swift
       - path: Backup.swift

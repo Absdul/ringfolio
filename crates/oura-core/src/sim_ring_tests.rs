@@ -22,6 +22,10 @@ struct SimRing {
     /// Answer an empty range with the last few events again, as some firmware does.
     replays_tail: AtomicBool,
     requests: Mutex<Vec<Vec<u8>>>,
+    /// `None` accepts any key. Otherwise the key this ring holds, or none after a reset.
+    lock: Mutex<Option<Option<[u8; 16]>>>,
+    /// Install the key, then drop the link before answering.
+    loses_key_reply: AtomicBool,
 }
 
 struct Link(Arc<SimRing>);
@@ -44,7 +48,25 @@ fn packet(tag: u8, payload: &[u8]) -> Vec<u8> {
 
 impl SimRing {
     fn reply(&self, r: &[u8], session: &RingSession) -> Vec<Vec<u8>> {
+        let lock = *self.lock.lock().unwrap();
         match r {
+            [0x24, 16, key @ ..] if lock == Some(None) => {
+                *self.lock.lock().unwrap() = Some(Some(key.try_into().unwrap()));
+                if self.loses_key_reply.swap(false, Ordering::SeqCst) {
+                    session.cancel("ring disconnected".into());
+                    return vec![];
+                }
+                vec![packet(0x25, &[0])]
+            }
+            [0x24, ..] if lock.is_some() => vec![packet(0x25, &[1])],
+            [0x2f, _, 0x2d, proof @ ..] if lock.is_some() => {
+                let verdict = match lock.unwrap() {
+                    None => 2,
+                    Some(k) if oura_protocol::auth::encrypt_nonce(&k, &[7; 15])[..] == *proof => 0,
+                    Some(_) => 1,
+                };
+                vec![packet(0x2f, &[0x2e, verdict])]
+            }
             [0x2f, _, 0x2b, ..] => vec![packet(0x2f, &[&[0x2c][..], &[7; 15]].concat())],
             [0x2f, _, 0x2d, ..] => vec![packet(0x2f, &[0x2e, 0])],
             [0x2f, _, 0x41, ..] => vec![packet(0x2f, &[0x00, 0x41])], // use the plain fetch
@@ -199,4 +221,72 @@ async fn a_backup_restores_every_record_and_position() {
     std::fs::rename(&copy, rig.db()).unwrap();
     assert_eq!(rig.stored(), before);
     assert_eq!(rig.sync().await.unwrap().inserted, 0, "the restored copy knows where it stopped");
+}
+
+// ── pairing ──
+
+/// One connection to a ring that checks keys.
+fn connect(ring: &Arc<SimRing>) -> (Arc<SimRing>, Arc<RingSession>) {
+    let next = Arc::new(SimRing {
+        lock: Mutex::new(*ring.lock.lock().unwrap()),
+        loses_key_reply: AtomicBool::new(ring.loses_key_reply.load(Ordering::SeqCst)),
+        ..Default::default()
+    });
+    let session = RingSession::new(Box::new(Link(next.clone())));
+    let _ = next.session.set(Arc::downgrade(&session));
+    (next, session)
+}
+fn ring_holding(key: Option<[u8; 16]>) -> Arc<SimRing> {
+    Arc::new(SimRing { lock: Mutex::new(Some(key)), ..Default::default() })
+}
+fn tags(ring: &SimRing) -> Vec<u8> {
+    ring.requests.lock().unwrap().iter().map(|r| r[0]).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_a_reset_ring_installs_exactly_the_saved_key() {
+    let (ring, session) = connect(&ring_holding(None));
+    let report = session.pair_saved_key(KEY.into(), false).await.unwrap();
+    assert_eq!((report.serial.as_str(), report.key_hex.as_str()), ("SIM0001", KEY));
+    assert_eq!(*ring.lock.lock().unwrap(), Some(parse_key(KEY)));
+    // Nothing but the serial is asked before the key: some rings allow only one chance.
+    assert_eq!(tags(&ring)[..2], [0x18, 0x24]);
+    assert!(!tags(&ring).contains(&0x1a), "pairing never resets");
+    // The key still opens the ring on a new connection, and a different one does not.
+    let (_, again) = connect(&ring);
+    assert!(again.status(KEY.into()).await.is_ok() || again.pair_saved_key(KEY.into(), true).await.is_ok());
+    let (_, wrong) = connect(&ring);
+    assert!(wrong.status("f".repeat(32)).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_reply_while_pairing_does_not_lose_the_ring() {
+    let start = ring_holding(None);
+    start.loses_key_reply.store(true, Ordering::SeqCst);
+    let (ring, session) = connect(&start);
+    assert!(session.pair_saved_key(KEY.into(), false).await.is_err());
+    assert_eq!(*ring.lock.lock().unwrap(), Some(parse_key(KEY)), "the ring took the key anyway");
+    let (ring, session) = connect(&ring);
+    let report = session.pair_saved_key(KEY.into(), true).await.unwrap();
+    assert_eq!(report.serial, "SIM0001");
+    assert!(!tags(&ring).contains(&0x24), "it is recognised, not installed again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_still_installs_the_key_if_the_ring_never_got_it() {
+    let (ring, session) = connect(&ring_holding(None));
+    session.pair_saved_key(KEY.into(), true).await.unwrap();
+    assert_eq!(*ring.lock.lock().unwrap(), Some(parse_key(KEY)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ring_that_belongs_to_another_app_is_left_alone() {
+    let theirs = Some([9; 16]);
+    for retry in [false, true] {
+        let (ring, session) = connect(&ring_holding(theirs));
+        let error = session.pair_saved_key(KEY.into(), retry).await.err().unwrap().to_string();
+        assert!(error.contains("set_auth_key status"), "{error}");
+        assert_eq!(*ring.lock.lock().unwrap(), Some(theirs));
+        assert!(!tags(&ring).contains(&0x1a));
+    }
 }

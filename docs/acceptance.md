@@ -61,6 +61,18 @@ Every check below passed in GitHub's validation run for build 7.
 | A picker that never starts, never opens or is blocked ends with an explanation | `PickerFlowTests` |
 | Re-signing refuses a lost HealthKit permission, a changed app ID or an older build | `tools/resign` tests |
 
+## Pairing build (owner approved the reset on 2026-12-27)
+
+| Check | How |
+|---|---|
+| The key is stored and read back before the ring hears of it | `PairingTests` |
+| Nothing is asked of the ring before the key except its serial | `sim_ring_tests`: `pairing_a_reset_ring_installs_exactly_the_saved_key` |
+| A lost reply does not lose the ring | `sim_ring_tests`: `a_lost_reply_while_pairing_does_not_lose_the_ring` |
+| A ring that belongs to another app is left alone | `sim_ring_tests`: `a_ring_that_belongs_to_another_app_is_left_alone` |
+| A saved backup is reopened, and must contain the current key | `PairingTests` |
+| The app cannot erase a ring | `CapabilityTests`, Build IPA workflow |
+| Pairing with the real ring | On the phone: not run |
+
 Not provable before pairing: background sync with the real ring, and anything about which
 sensors the ring records, how often, or what they cost in battery.
 

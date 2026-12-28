@@ -236,29 +236,29 @@ enum DB {
     }
 }
 
-/// The ring auth key (exported from the desktop client) kept in the Keychain.
+/// The ring auth key kept in the Keychain. `pending` is a new key the ring may not hold yet.
 enum Keychain {
-    private static let account = "ring-auth-key"
-    private static var base: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: account]
+    enum Slot: String { case current = "ring-auth-key", pending = "ring-auth-key-pending" }
+    private static func base(_ slot: Slot) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: slot.rawValue]
     }
     /// Readable while the phone is locked (after the first unlock since boot), because a
     /// background sync has to authenticate with the ring. It never leaves this device.
     /// Updates in place: deleting first could lose the only copy if the add then failed.
     @discardableResult
-    static func saveKey(_ hex: String) -> Bool {
+    static func saveKey(_ hex: String, _ slot: Slot = .current) -> Bool {
         let values: [String: Any] = [
             kSecValueData as String: Data(hex.utf8),
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
-        let updated = SecItemUpdate(base as CFDictionary, values as CFDictionary)
+        let updated = SecItemUpdate(base(slot) as CFDictionary, values as CFDictionary)
         if updated == errSecSuccess { return true }
         guard updated == errSecItemNotFound else { return false }
-        return SecItemAdd(base.merging(values) { $1 } as CFDictionary, nil) == errSecSuccess
+        return SecItemAdd(base(slot).merging(values) { $1 } as CFDictionary, nil) == errSecSuccess
     }
-    static func clearKey() { SecItemDelete(base as CFDictionary) }
-    static func loadKey() -> String? {
-        var q = base
+    static func clearKey(_ slot: Slot = .current) { SecItemDelete(base(slot) as CFDictionary) }
+    static func loadKey(_ slot: Slot = .current) -> String? {
+        var q = base(slot)
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: AnyObject?
@@ -524,7 +524,7 @@ final class RingSync: ObservableObject {
     /// Only proceeds when the ring that answers reports `confirmSerial`, so this cannot
     /// wipe someone else's ring sitting on the same charger.
     func factoryReset(keyHex: String, confirmSerial: String) async -> Bool {
-        guard RingSafety.ringSetupEnabled else { status = RingSafety.blockedMessage; return false }
+        guard RingSafety.eraseEnabled else { status = RingSafety.blockedMessage; return false }
         guard !busy else { return false }
         guard WorkCoordinator.shared.available else { status = "paused — open the app to reset"; return false }
         connectionIssue = nil
@@ -580,17 +580,15 @@ final class RingSync: ObservableObject {
         }
     }
 
-    /// Adopt a **factory-reset** ring from the phone alone: connect, install a freshly
-    /// minted 16-byte auth key, and save it to the Keychain. Returns the key as 32 hex
-    /// characters so the UI can offer a backup — it is the only copy, and a lost key
-    /// costs another factory reset.
+    /// Adopt a **freshly reset** ring: store a new key, install it on the ring, and prove it.
+    /// Returns whether the ring now belongs to this app. Safe to call again after any failure.
     ///
-    /// `existingKeyHex` re-installs a key you already hold instead of minting one.
-    /// A ring that still holds a key rejects this; reset it first.
-    func pair(existingKeyHex: String? = nil) async -> String? {
-        guard RingSafety.ringSetupEnabled else { status = RingSafety.blockedMessage; return nil }
-        guard !busy else { return nil }
-        guard WorkCoordinator.shared.available else { status = "paused — open the app to pair"; return nil }
+    /// The first connection after a reset may be the only one in which a ring takes a new key,
+    /// so nothing here connects, checks or asks the ring anything beforehand.
+    func pair(vault: RingKeyVault = .keychain) async -> Bool {
+        guard RingSafety.pairingEnabled else { status = RingSafety.blockedMessage; return false }
+        guard !busy else { return false }
+        guard WorkCoordinator.shared.available else { status = "Open the app to pair."; return false }
         connectionIssue = nil
         busy = true
         paused = false
@@ -601,58 +599,76 @@ final class RingSync: ObservableObject {
             IdleTimerLock.release("ring-pair")
             Task { await WorkGate.shared.release() }
             WorkCoordinator.shared.endCleanup()
-            pump?.cancel()
-            pump = nil
-            // free the ring's single BLE link, exactly as a sync does
-            transport?.disconnect()
-            transport = nil
-            session = nil
+            dropLink()
         }
-
-        dlog("pair", "start — scanning for a reset ring")
-        status = "looking for a ring on its charger…"
-        if RingPicker.isRequired {
-            do { rememberPeripheral(try await RingPicker.choose(replacing: true)) }
-            catch { status = error.localizedDescription; return nil }
+        status = "Creating a key for your ring…"
+        guard let (key, resuming) = vault.prepare() else {
+            status = "This iPhone couldn’t store a new key, so nothing was sent to the ring. Restart the iPhone and try again."
+            return false
         }
-        let t = BLETransport(nameContains: "Oura", preferredPeripheralID: RingPicker.isRequired ? preferredPeripheralID : nil)
-        transport = t
-        do {
-            try await t.connect(direct: RingPicker.isRequired)
-        } catch {
-            dlog("pair", "BLE connect FAILED: \(error)")
-            if case BLEError.poweredOff = error {
-                status = "Bluetooth unavailable — check power and permission in Settings"
-            } else {
-                status = "couldn't connect (\(error)) — put the reset ring on its charger next to this iPhone"
+        dlog("pair", "start resuming=\(resuming)")
+        var mayBeInstalled = resuming, chooseAgain = false
+        for attempt in 1...3 {
+            do {
+                if RingPicker.isRequired {
+                    // A ring chosen before the reset needs no window. Its Bluetooth identity
+                    // can change, so if it can't be reached the next attempt chooses again.
+                    status = "Looking for your ring…"
+                    rememberPeripheral(try await RingPicker.choose(replacing: chooseAgain))
+                }
+            } catch { status = error.localizedDescription; return false }
+            let t = BLETransport(nameContains: "Oura", preferredPeripheralID: RingPicker.isRequired ? preferredPeripheralID : nil)
+            transport = t
+            status = "Connecting. If iPhone asks to pair, tap Pair."
+            do {
+                try await t.connect(timeout: 75, direct: RingPicker.isRequired)
+            } catch {
+                dlog("pair", "attempt \(attempt) connect failed: \(error)")
+                dropLink()
+                let problem = PairingProblem(error)
+                status = problem.advice
+                if problem != .other || paused { return false }
+                chooseAgain = attempt == 1
+                continue
             }
-            return nil
+            let s = RingSession(writer: RingWriter(t))
+            session = s
+            let frames = t.notifications
+            pump = Task {
+                for await frame in frames { s.pushFrame(data: frame) }
+                s.cancel(reason: "transport closed")
+            }
+            status = "Giving the ring its new key…"
+            do {
+                let report = try await s.pairSavedKey(keyHex: key, maybeInstalled: mayBeInstalled)
+                guard vault.commit(key) else {
+                    status = "The ring is paired, but this iPhone couldn’t finish storing the key. Don’t delete the app. Restart the iPhone and tap Pair again."
+                    return false
+                }
+                rememberSerial(report.serial)
+                rememberPeripheral(t.connectedPeripheralID)
+                dlog("pair", "paired")
+                status = "Paired. The key is stored on this iPhone."
+                return true
+            } catch {
+                dlog("pair", "attempt \(attempt) failed: \(error)")
+                dropLink()
+                let problem = PairingProblem(error)
+                status = problem.advice
+                if problem != .other || paused { return false }
+                mayBeInstalled = true   // the ring may have taken it before the link dropped
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
         }
+        return false
+    }
 
-        let s = RingSession(writer: RingWriter(t))
-        session = s
-        let frames = t.notifications
-        pump = Task {
-            for await frame in frames { s.pushFrame(data: frame) }
-            s.cancel(reason: "transport closed")
-        }
-
-        status = "installing a new key…"
-        do {
-            let report = try await s.pair(existingKeyHex: existingKeyHex)
-            // Persist BEFORE anything else can fail: the ring now holds this key and
-            // will not hand it back.
-            Keychain.saveKey(report.keyHex)
-            rememberSerial(report.serial)
-            rememberPeripheral(t.connectedPeripheralID)
-            dlog("pair", "paired \(report.serial) minted=\(report.minted)")
-            status = "paired with \(report.serial) — key saved to this iPhone. Back it up: it can't be read off the ring."
-            return report.keyHex
-        } catch {
-            dlog("pair", "FAILED: \(error)")
-            status = "pairing failed: \(error)"
-            return nil
-        }
+    private func dropLink() {
+        pump?.cancel()
+        pump = nil
+        transport?.disconnect()
+        transport = nil
+        session = nil
     }
 
     @discardableResult

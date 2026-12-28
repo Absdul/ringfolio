@@ -343,28 +343,20 @@ struct SyncView: View {
                     .foregroundStyle(Obs.ink2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if RingSafety.ringSetupEnabled { pairReset }
+            if RingSafety.pairingEnabled { pairReset }
         }
     }
 
-    /// Adopt a factory-reset ring without a computer: mint the key on this iPhone.
     private var pairReset: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                keyFocused = false
-                Task { if let minted = await ring.pair() { key = minted } }
-            } label: {
-                (Text("No key? ").foregroundStyle(Obs.ink2)
-                 + Text("Pair a factory-reset ring").foregroundStyle(Obs.ink).underline())
-                    .font(.footnote)
-            }
-            .buttonStyle(.plain)
-            .disabled(ring.busy)
-            Text("Write the new key down: it cannot be read back from the ring.")
+        NavigationLink {
+            PairingGuide(ring: ring) { key = Keychain.loadKey() ?? key; onSynced($0) }
+        } label: {
+            (Text("No key? ").foregroundStyle(Obs.ink2)
+             + Text("Pair a freshly reset ring").foregroundStyle(Obs.ink).underline())
                 .font(.footnote)
-                .foregroundStyle(Obs.muted)
-                .fixedSize(horizontal: false, vertical: true)
         }
+        .buttonStyle(.plain)
+        .disabled(ring.busy)
     }
 
     @ViewBuilder
@@ -493,7 +485,7 @@ struct SyncView: View {
                 SupportRow(icon: "trash", title: "Reset local sync data",
                            detail: "The next sync fetches it again",
                            tint: Obs.alert, disabled: ring.busy) { confirmReset = true }
-                if RingSafety.ringSetupEnabled {
+                if RingSafety.eraseEnabled {
                     SupportDivider()
                     SupportRow(icon: "exclamationmark.triangle", title: "Factory-reset the ring",
                                detail: ring.knownSerial == nil

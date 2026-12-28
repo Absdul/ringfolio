@@ -146,7 +146,8 @@ the iOS app shows or uses them:
 - `workouts` (detected, with lasting ids and the wearer's decisions) and `scores` (readiness,
   activity, stress, resilience), plus the review and editing screens.
 - Background sync through CoreBluetooth restoration, Apple's accessory picker (which replaces
-  scanning on iOS 18+), the Capability check screen, and the passphrase-locked backup.
+  scanning on iOS 18+), the Capability check screen, the
+  passphrase-locked backup, and pairing that stores the key before the ring gets it.
 - Apple Health export built on `health_items_json` with sync identifiers and versions. Android
   keeps its own exporter.
 - `RingSession.status`, `set_features` and `live_heart_rate`. Exposed, not yet on any screen.

@@ -7,6 +7,7 @@ struct CapabilityView: View {
     @Environment(\.scenePhase) private var phase
     @State private var testingHealth = false
     var openDashboard: () -> Void
+    @State private var pairing = false
 
     private var results: [ProbeResult] { log.results.values.sorted { $0.id < $1.id } }
 
@@ -49,9 +50,11 @@ struct CapabilityView: View {
                     ShareLink("Share report", item: log.report())
                     Button("Stop the wake-up test") { BluetoothProbe.shared.disarm() }
                     Button("Open dashboard", action: openDashboard)
+                    if RingSafety.pairingEnabled { Button("Pair a freshly reset ring") { pairing = true } }
                 } footer: { Text("The report contains test outcomes only, no health values or account details.") }
             }
             .navigationTitle("Capability check")
+            .navigationDestination(isPresented: $pairing) { PairingGuide(ring: .shared) { _ in } }
         }
         .tint(Obs.ink)
         .task { refreshSigning(); await LockedProbe.shared.confirmIfNeeded() }

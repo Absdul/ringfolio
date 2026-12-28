@@ -690,6 +690,29 @@ impl RingSession {
         }
     }
 
+    /// Like `pair`, for a key the caller has **already stored safely**, so an interrupted
+    /// attempt can never leave the ring holding a key nobody has.
+    ///
+    /// With `maybe_installed`, first tries the key: an earlier attempt may have installed it
+    /// and lost only the reply. Leave it false on the first try, because a ring may accept a
+    /// new key only on its first connection after a reset, before anything else is asked.
+    pub async fn pair_saved_key(
+        &self,
+        key_hex: String,
+        maybe_installed: bool,
+    ) -> Result<PairReport, SyncError> {
+        self.until_cancelled(async {
+            if maybe_installed {
+                if let Ok(client) = self.authenticated(&key_hex).await {
+                    let serial = client.serial().await.map_err(failed)?;
+                    return Ok(PairReport { serial, key_hex, minted: false });
+                }
+            }
+            self.pair_inner(Some(key_hex)).await
+        })
+        .await
+    }
+
     /// **DESTRUCTIVE.** Wipe the ring back to factory state: the installed auth key,
     /// every BLE bond, the on-ring event buffer and the anthropometric profile are
     /// erased. Sync first — anything still only on the ring is lost.
