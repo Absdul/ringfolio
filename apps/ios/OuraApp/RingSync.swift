@@ -834,6 +834,7 @@ final class RingSync: ObservableObject {
                 clearIncompleteSync()
                 BackgroundSync.shared.startIfPaired()   // first sync after pairing
                 dlog("sync", "OK run=\(runID) inserted=\(report.inserted) events=\(report.eventsSynced) cursor=\(report.nextCursor)")
+                await RingSensors.shared.check(s, key: key, source: source)
                 status = "Sync complete."
                 return report
             } catch {

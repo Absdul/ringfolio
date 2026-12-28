@@ -71,7 +71,9 @@ Every check below passed in GitHub's validation run for build 7.
 | A ring that belongs to another app is left alone | `sim_ring_tests`: `a_ring_that_belongs_to_another_app_is_left_alone` |
 | A saved backup is reopened, and must contain the current key | `PairingTests` |
 | The app cannot erase a ring | `CapabilityTests`, Build IPA workflow |
-| Pairing with the real ring | Build 8, Dec 27: iOS never connected to the reset ring, so no key was sent. Build 9 lets iOS pair inside its own window and listens for the ring while connecting: not run |
+| Pairing with the real ring | Build 8 never connected. Build 9, Dec 28: paired at the first try and synced 3,390 records without a retry |
+| The saved backup holds the ring's key | Build 9, Dec 28: reopened and confirmed on the phone |
+| Optional sensors are switched on after a reset, and a refused one doesn't block the rest | `sim_ring_tests`, `SensorTests`. On the phone: not run |
 
 Not provable before pairing: background sync with the real ring, and anything about which
 sensors the ring records, how often, or what they cost in battery.

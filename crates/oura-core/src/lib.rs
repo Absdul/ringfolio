@@ -220,6 +220,54 @@ fn raw_events(db_path: &str, name_filter: &str, limit: u32) -> Result<serde_json
     Ok(json!({ "counts": counts, "events": events }))
 }
 
+/// How completely each kind of record was captured, without any measured value: count, first
+/// and last time, the usual spacing and the longest gap. Times are Unix seconds.
+///
+/// Returns `{ types: [{name, count, first, last, typical_s, longest_gap_s, gap_start}] }`, or `{ "error": … }`.
+#[uniffi::export]
+pub fn coverage_json(db_path: String, since_unix: i64) -> String {
+    match coverage(&db_path, since_unix) {
+        Ok(v) => v.to_string(),
+        Err(e) => json!({ "error": e }).to_string(),
+    }
+}
+
+fn coverage(db_path: &str, since: i64) -> Result<serde_json::Value, String> {
+    use rusqlite::OpenFlags;
+    let conn = rusqlite::Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| e.to_string())?;
+    let clock = oura_summary::ring_time::RingClock::from_events(&clock_rows(&conn)?);
+    let mut times: std::collections::BTreeMap<String, Vec<i64>> = Default::default();
+    let mut stmt = conn
+        .prepare("SELECT name, ring_timestamp, captured_unix FROM events")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        let (name, ds, captured) = row.map_err(|e| e.to_string())?;
+        let at = clock.unix_s(ds, captured) as i64;
+        if at >= since {
+            times.entry(name).or_default().push(at);
+        }
+    }
+    let types: Vec<_> = times
+        .into_iter()
+        .map(|(name, mut t)| {
+            t.sort_unstable();
+            let mut steps: Vec<(i64, i64)> = t.windows(2).map(|w| (w[1] - w[0], w[0])).collect();
+            let longest = steps.iter().max().copied();
+            steps.sort_unstable();
+            json!({
+                "name": name, "count": t.len(), "first": t[0], "last": t[t.len() - 1],
+                "typical_s": steps.get(steps.len() / 2).map(|s| s.0),
+                "longest_gap_s": longest.map(|s| s.0), "gap_start": longest.map(|s| s.1),
+            })
+        })
+        .collect();
+    Ok(json!({ "types": types }))
+}
+
 /// `Store::decoded_events` order and shape, with JSON only for the time anchors
 /// (`0x42` time_sync, `0x85` RTC beacon) — the only bodies `RingClock` parses —
 /// plus raw `0x41` (`ring_start`, 14 bytes) rows whose `decoded_json` is NULL.
@@ -635,11 +683,21 @@ impl RingSession {
         on: Vec<u8>,
         off: Vec<u8>,
     ) -> Result<Vec<RingFeature>, SyncError> {
-        let changes: Vec<(u8, u8)> =
+        let mut changes: Vec<(u8, u8)> =
             on.into_iter().map(|f| (f, 1)).chain(off.into_iter().map(|f| (f, 0))).collect();
+        // Exercise heart rate depends on real steps, so that one goes first.
+        changes.sort_by_key(|c| (c.0 != oura_protocol::protocol::feature::REAL_STEPS, c.0));
+        let capture = oura_protocol::protocol::CAPTURE_FEATURES;
+        if let Some(bad) = changes.iter().find(|c| !capture.iter().any(|f| f.0 == c.0)) {
+            return Err(SyncError::Failed(format!("not a capture sensor: {:#04x}", bad.0)));
+        }
         self.until_cancelled(async {
             let client = self.authenticated(&key_hex).await?;
-            client.set_capture_modes(&changes).await.map(features).map_err(failed)
+            // One refusal must not keep the others off. The modes read back tell the truth.
+            for (id, mode) in changes {
+                let _ = client.set_feature_mode(id, mode).await;
+            }
+            Ok(features(client.capture_features().await))
         })
         .await
     }

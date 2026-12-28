@@ -444,6 +444,14 @@ struct SyncView: View {
                 }
                 SupportDivider()
                 NavigationLink {
+                    RingSensorsView(ring: ring) { if let report = await ring.run(keyHex: key) { onSynced(report) } }
+                } label: {
+                    SupportRowLabel(icon: "sensor", title: "Sensors and recording",
+                                    detail: "What the ring records, and any gaps", trailing: "chevron.right")
+                }
+                .buttonStyle(.plain)
+                SupportDivider()
+                NavigationLink {
                     ResearchExportView()
                 } label: {
                     SupportRowLabel(icon: "tablecells", title: "Research export",

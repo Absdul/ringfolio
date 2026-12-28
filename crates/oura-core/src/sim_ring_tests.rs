@@ -26,6 +26,9 @@ struct SimRing {
     lock: Mutex<Option<Option<[u8; 16]>>>,
     /// Install the key, then drop the link before answering.
     loses_key_reply: AtomicBool,
+    /// Modes of the optional sensors this ring has; one it refuses to switch.
+    sensors: Mutex<std::collections::BTreeMap<u8, u8>>,
+    refuses: Mutex<Option<u8>>,
 }
 
 struct Link(Arc<SimRing>);
@@ -70,6 +73,18 @@ impl SimRing {
             [0x2f, _, 0x2b, ..] => vec![packet(0x2f, &[&[0x2c][..], &[7; 15]].concat())],
             [0x2f, _, 0x2d, ..] => vec![packet(0x2f, &[0x2e, 0])],
             [0x2f, _, 0x41, ..] => vec![packet(0x2f, &[0x00, 0x41])], // use the plain fetch
+            [0x2f, _, 0x20, id] => match self.sensors.lock().unwrap().get(id) {
+                Some(mode) => vec![packet(0x2f, &[0x21, *id, *mode, 0, 0, 0])],
+                None => vec![],
+            },
+            [0x2f, _, 0x22, id, mode] => {
+                let refused = *self.refuses.lock().unwrap() == Some(*id);
+                if !refused {
+                    self.sensors.lock().unwrap().insert(*id, *mode);
+                }
+                vec![packet(0x2f, &[0x23, *id, refused as u8])]
+            }
+            [0x0c, ..] => vec![packet(0x0d, &[81, 0, 0])],
             [0x2f, _, sub, ..] => vec![packet(0x2f, &[sub + 1, 0, 0])],
             [0x18, 0x03, 0x08, ..] => vec![packet(0x19, b"\0SIM0001")],
             [0x18, 0x03, 0x18, ..] => vec![packet(0x19, b"\0BLB_03")],
@@ -289,4 +304,45 @@ async fn a_ring_that_belongs_to_another_app_is_left_alone() {
         assert_eq!(*ring.lock.lock().unwrap(), Some(theirs));
         assert!(!tags(&ring).contains(&0x1a));
     }
+}
+
+// ── sensors and coverage ──
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_refused_sensor_does_not_keep_the_others_off() {
+    let ring = Arc::new(SimRing {
+        sensors: Mutex::new([(2, 1), (3, 0), (4, 0), (8, 1), (0x0b, 0), (0x0d, 0)].into()),
+        refuses: Mutex::new(Some(3)),
+        ..Default::default()
+    });
+    let session = RingSession::new(Box::new(Link(ring.clone())));
+    let _ = ring.session.set(Arc::downgrade(&session));
+    let before = session.status(KEY.into()).await.unwrap();
+    assert_eq!(before.battery_pct, 81);
+    let after = session.set_features(KEY.into(), vec![3, 4, 0x0b], vec![0x0d]).await.unwrap();
+    let mode = |id| after.iter().find(|f| f.id == id).unwrap().mode;
+    assert_eq!((mode(3), mode(4), mode(0x0b), mode(0x0d)), (Some(0), Some(1), Some(1), Some(0)));
+    let writes: Vec<u8> =
+        ring.requests.lock().unwrap().iter().filter(|r| r[0] == 0x2f && r[2] == 0x22).map(|r| r[3]).collect();
+    assert_eq!(writes[0], 0x0b, "real steps goes first");
+    // Anything that is not a capture sensor is refused before the ring hears of it.
+    let sent = ring.requests.lock().unwrap().len();
+    assert!(session.set_features(KEY.into(), vec![0x0e], vec![]).await.is_err());
+    assert_eq!(ring.requests.lock().unwrap().len(), sent);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn coverage_finds_the_gap_and_reveals_no_values() {
+    let mut events = motion(1000, 10); // every 30 s
+    events.extend(motion(1000 + 9 * 300 + 36_000, 10)); // after an hour without data
+    let mut rig = Rig::new("coverage", events);
+    rig.sync().await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&coverage_json(rig.db(), 0)).unwrap();
+    let t = v["types"].as_array().unwrap().iter().find(|t| t["count"] == 20).expect("motion");
+    assert_eq!(t["typical_s"], 30);
+    assert_eq!(t["longest_gap_s"], 3600);
+    let mut keys: Vec<_> = t.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(keys, ["count", "first", "gap_start", "last", "longest_gap_s", "name", "typical_s"]);
+    assert!(coverage_json("/nowhere/x.db".into(), 0).contains("error"));
 }
