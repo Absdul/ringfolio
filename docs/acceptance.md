@@ -32,8 +32,8 @@ Added with build 3, because Apple's accessory picker replaces ordinary scanning:
 |---|---|---|
 | Ring can be chosen in Apple's picker | On the phone: Find my ring | **Failed on build 4** (company ID not declared). Passed on build 5: iOS lists the ring as chosen, though that build also showed a false "Bluetooth is off" |
 | The chosen ring accepts a connection | On the phone: runs after Find my ring | Passed on build 5, connected 4 times |
-| Background wake-up still works after that | On the phone: Test background wake-up | Not run |
-| iOS restarts the app after it is swiped away | On the phone: Test after swiping away | Not run |
+| Background wake-up still works after that | On the phone: Test background wake-up | Passed on build 5 |
+| iOS restarts the app after it is swiped away | On the phone: Test after swiping away | Passed once on build 5 |
 
 ## Phase 2: foundation (ring untouched)
 
