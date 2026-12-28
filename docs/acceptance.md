@@ -17,8 +17,10 @@ Phone results are from the owner's iPhone on iOS 27.0.1, build 1, free Apple ID,
 | All 12 Health types save, correct, ignore an old version, delete | On the phone | Passed |
 | Key, database and Health work while locked | On the phone | Passed |
 | Data survives a re-sign of the same build | On the phone | Passed |
-| Data survives an update to a newer build | On the phone, build 2 over build 1 | Not run |
-| Data and HealthKit survive an unattended re-sign | On the phone, `tools/resign` | Not run |
+| Data, HealthKit and all 12 Health types survive an update | On the phone, build 2 over build 1 | Passed |
+| Unattended re-sign over USB: HealthKit and app ID kept, installed, no failures | `tools/resign`, started by macOS | Passed |
+| App data and Health still work after that re-sign | On the phone | Not confirmed |
+| Unattended re-sign over Wi-Fi | `tools/resign`, started by macOS | Not run |
 | Ring is visible, nothing sent to it | On the phone | Passed |
 | iOS wakes the app in the background for the ring | On the phone | Passed |
 | iPhone motion history (optional) | On the phone | Passed |

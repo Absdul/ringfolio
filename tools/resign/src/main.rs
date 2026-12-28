@@ -376,7 +376,10 @@ fn schedule(on: bool) -> Result<(), Report> {
     let log = home().join("log.txt").to_string_lossy().to_string();
     let job = plist::Value::Dictionary(plist::Dictionary::from_iter([
         ("Label", plist::Value::from(AGENT)),
+        // Keeps an idle Mac from falling asleep halfway through signing.
         ("ProgramArguments", plist::Value::Array(vec![
+            "/usr/bin/caffeinate".into(),
+            "-i".into(),
             std::env::current_exe()?.to_string_lossy().to_string().into(),
             "scheduled".into(),
         ])),
