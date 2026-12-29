@@ -304,6 +304,13 @@ enum Sleep {
         return m >= 60 ? "\(m / 60)h \(m % 60)m" : "\(m)m"
     }
 
+    /// A nap in one line: when, and how much of it was sleep if that is known.
+    static func napLine(_ n: NightRow) -> String {
+        let asleep = n.stagingComplete ? Double(asleepS(n.analysisStages, inBedS: n.durationS)) / 60 : 0
+        let length = asleep > 0 ? "\(duration(asleep)) asleep" : duration(n.durationS / 60)
+        return "\(n.start ?? "–") → \(n.end ?? "–") · \(length)"
+    }
+
     /// The night in one line, for the home screen.
     static func oneLine(_ n: NightRow) -> String {
         let parts = breakdown(n.analysisStages, inBedS: n.durationS)
@@ -1675,6 +1682,14 @@ struct SleepReport: View {
 
             if editingBedtime {
                 bedtimeEditor(n)
+            }
+
+            let naps = s.otherSleeps(forDay: day)
+            if !naps.isEmpty {
+                Rule("Also slept")
+                ForEach(naps, id: \.stagingKey) { nap in
+                    Text(Sleep.napLine(nap)).font(Obs.mono(12)).foregroundStyle(Obs.ink)
+                }
             }
 
             if let score = n.sleep_score {

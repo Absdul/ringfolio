@@ -291,12 +291,18 @@ struct UndatedNight: Codable {
     var captured_unix: Int64?; var source: String?
     var reason: String?; var recoverable: Bool?
 }
+/// What the ring itself said about sleep, before the app interprets it. Unix seconds.
+struct SleepEvidence: Codable, Equatable {
+    var declared: [[Int64]] = []   // [start, end, when it was received]
+    var asleep: [[Int64]] = []     // [start, end] of each stretch the ring called asleep
+}
 struct Summary: Codable {
     var analysis_digest: String? = nil
     var analysis_version: Int? = nil
     var digest: String?
     var device: Device?
     var nights: [NightRow] = []
+    var sleepEvidence: SleepEvidence?
     var clock: ClockDiag?
     var vitals = Vitals()
     var activity_profile: [String: [Double]] = [:]   // date → 96 × 15-min mean MET-above-rest
@@ -322,6 +328,7 @@ struct Summary: Codable {
         case symptoms, scores
         case detected = "workouts"
         case sleepDebt = "sleep_debt"
+        case sleepEvidence = "sleep_evidence"
     }
     init() {}
     init(nights: [NightRow]) { self.nights = nights }
@@ -337,6 +344,7 @@ struct Summary: Codable {
         scores = try? c.decodeIfPresent(DailyScores.self, forKey: .scores)
         device = try? c.decodeIfPresent(Device.self, forKey: .device)
         nights = (try? c.decodeIfPresent([NightRow].self, forKey: .nights)) ?? []
+        sleepEvidence = try? c.decodeIfPresent(SleepEvidence.self, forKey: .sleepEvidence)
         clock = try? c.decodeIfPresent(ClockDiag.self, forKey: .clock)
         vitals = (try? c.decodeIfPresent(Vitals.self, forKey: .vitals)) ?? Vitals()
         activity_profile = (try? c.decodeIfPresent([String: [Double]].self, forKey: .activity_profile)) ?? [:]
@@ -395,6 +403,12 @@ extension Summary {
         let cands = nights.filter { wakeYmd($0) == day }
         if let best = cands.max(by: { ($0.in_bed_h ?? 0) < ($1.in_bed_h ?? 0) }) { return best }
         return nights.first { $0.ymd == nil && ($0.date ?? "").hasSuffix(String(day.suffix(5))) }
+    }
+    /// Naps and any other sleep that ended on `day`, earliest first.
+    func otherSleeps(forDay day: String) -> [NightRow] {
+        guard let main = night(forDay: day) else { return [] }
+        return nights.filter { wakeYmd($0) == day && $0.stagingKey != main.stagingKey }
+            .sorted { ($0.start_unix ?? 0) < ($1.start_unix ?? 0) }
     }
     func workoutsOn(_ day: String) -> [WorkoutSession] {
         workouts.filter { $0.isWorkout >= 0.5 && $0.dayLabel == day }

@@ -40,6 +40,9 @@ struct TodayCard: View {
                             Text("efficiency \(Int(e))%").font(Obs.mono(12))
                                 .foregroundStyle(e >= 85 ? Obs.good : (e < 75 ? Obs.bad : Obs.ink2))
                         }
+                        ForEach(s.otherSleeps(forDay: day), id: \.stagingKey) { nap in
+                            Text("also slept \(Sleep.napLine(nap))").font(Obs.mono(11)).foregroundStyle(Obs.ink2)
+                        }
                     }
                     .contentShape(Rectangle())
                 }.buttonStyle(.plain)

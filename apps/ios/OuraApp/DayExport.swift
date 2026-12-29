@@ -11,6 +11,9 @@ struct DayExport: Encodable {
         var metrics: Metrics?
         var autonomic: Autonomic?
         var sleep_debt: SleepDebtDay?
+        var other_sleeps: [String]
+        /// Only what touches this day, so a missing nap can be explained.
+        var ring_said: SleepEvidence?
     }
     struct Metrics: Encodable {
         var asleep_min: Double; var sol_min: Double; var rem_latency_min: Double?
@@ -79,7 +82,9 @@ struct DayExport: Encodable {
             }
             sleep = SleepSection(night: n, metrics: metrics.map(Metrics.init),
                           autonomic: autonomic,
-                          sleep_debt: s.sleepDebt?.days.first { $0.date == day })
+                          sleep_debt: s.sleepDebt?.days.first { $0.date == day },
+                          other_sleeps: s.otherSleeps(forDay: day).map(Sleep.napLine),
+                          ring_said: s.sleepEvidence.map { Self.evidence($0, day: day) })
         case .activity:
             activity = ActivitySection(daily: s.activity_daily[day],
                                 profile_met: s.activity_profile[day] ?? [],
@@ -87,6 +92,14 @@ struct DayExport: Encodable {
                                 workouts: s.workoutsOn(day),
                                 model_errors: s.modelErrors.filter { $0.contains(day) })
         }
+    }
+
+    /// From six hours before local midnight to the end of the day.
+    static func evidence(_ e: SleepEvidence, day: String) -> SleepEvidence {
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd"
+        guard let midnight = f.date(from: day).map({ Int64($0.timeIntervalSince1970) }) else { return .init() }
+        let touches = { (r: [Int64]) in r.count >= 2 && r[1] >= midnight - 6 * 3600 && r[0] < midnight + 86_400 }
+        return .init(declared: e.declared.filter(touches), asleep: e.asleep.filter(touches))
     }
 
     var isEmpty: Bool { sleep == nil && activity == nil }

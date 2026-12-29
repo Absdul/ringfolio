@@ -9,8 +9,8 @@
 //! * `met` is the ring's own per-minute effort (`activity_information`), dated forward from
 //!   the event stamp as `build_summary` and the activity runner do. The direction is
 //!   inherited, not independently confirmed.
-//! * `gait` counts gait records (`0x7e`). What their columns mean is undocumented, so only
-//!   their presence is used: the ring's step processing found something to describe.
+//! * `gait` counts gait records (`0x7e`), each describing three 10-second windows. What
+//!   their columns mean is undocumented, so only their number is used.
 //! * `hr` uses quality-gated estimates only, for the reasons given in `hourly_hr`.
 
 use std::collections::BTreeMap;
@@ -93,12 +93,14 @@ pub fn build(events: &[(i64, u8, String, i64)], clock: &RingClock) -> Timeline {
 ///
 /// Effort alone is not walking: a swim or a ride reaches the same MET. Cadence bands are
 /// the usual adult walking and running ranges, so this is an estimate until calibrated.
+/// A gait record covers 30 seconds, so a minute with one is credited half a minute.
 pub fn estimated_steps(m: &Minute) -> Option<f64> {
     if m.gait == 0 {
         return None;
     }
     let met = m.met?;
-    Some(if met >= 7.0 {
+    let share = f64::from(m.gait.min(2)) / 2.0;
+    Some(share * if met >= 7.0 {
         155.0
     } else if met >= 3.0 {
         110.0
@@ -159,5 +161,13 @@ mod tests {
         let swim = Minute { met: Some(8.0), motion_s: Some(60.0), ..Default::default() };
         assert_eq!(estimated_steps(&swim), None);
         assert_eq!(estimated_steps(&Minute { gait: 2, ..swim }), Some(155.0));
+        assert_eq!(estimated_steps(&Minute { gait: 5, ..swim }), Some(155.0));
+    }
+
+    #[test]
+    fn one_gait_record_is_half_a_minute_of_walking() {
+        let walk = Minute { met: Some(3.5), gait: 1, ..Default::default() };
+        assert_eq!(estimated_steps(&walk), Some(55.0));
+        assert_eq!(estimated_steps(&Minute { gait: 2, ..walk }), Some(110.0));
     }
 }

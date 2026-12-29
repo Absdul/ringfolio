@@ -150,10 +150,13 @@ the iOS app shows or uses them:
   passphrase-locked backup, and pairing that stores the key before the ring gets it.
 - Apple Health export built on `health_items_json` with sync identifiers and versions. Android
   keeps its own exporter.
+- Naps beside the main sleep, and the ring's own sleep calls (`sleep_evidence`) in the sleep
+  report. The other clients still show only the longest sleep of a day.
 - `RingSession.status`, `set_features` and `live_heart_rate`. Exposed, not yet on any screen.
 
 `activity_daily.*.steps` and `distance_m` are now null when the ring recorded no gait, on
-every client. Effort alone used to be turned into steps.
+every client. Effort alone used to be turned into steps. A gait record covers 30 seconds, so a
+minute with only one counts half.
 
 ### Web-only, not on the native clients
 

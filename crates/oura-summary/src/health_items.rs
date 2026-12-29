@@ -96,6 +96,17 @@ pub fn build(c: &Context, since: i64) -> Value {
         if let Some(v) = n["spo2_mean"].as_f64().filter(|v| (70.0..=100.0).contains(v)) {
             items.push(item(format!("spo2.{key}"), "oxygen_saturation", start, end, v / 100.0, "estimated"));
         }
+        // Until build 14 one night could also be written as a second copy under an hour of
+        // its own. Naming those hours lets the client clear what it wrote there; a real
+        // second sleep is in `items`, which always wins over a removal.
+        for hour in start.div_euclid(3600)..=end.div_euclid(3600) {
+            let copy = format!("{}.{}", hour.div_euclid(24), hour.rem_euclid(24));
+            if copy != key {
+                groups.push(json!(format!("sleep.{copy}")));
+                remove.push(json!(format!("resp.{copy}")));
+                remove.push(json!(format!("spo2.{copy}")));
+            }
+        }
         let group = format!("sleep.{key}");
         let segments = sleep_segments(n, start, end, &group);
         if !segments.is_empty() {
@@ -291,7 +302,7 @@ mod tests {
         let m0 = T0 / 60;
         let mut t = Timeline::new();
         for m in 0..30 {
-            t.insert(m0 + m, Minute { met: Some(4.0), gait: (m < 15) as u8, ..Default::default() });
+            t.insert(m0 + m, Minute { met: Some(4.0), gait: 2 * (m < 15) as u8, ..Default::default() });
         }
         let v = run(&t, &[], &json!({}), T0);
         assert_eq!(of(&v, "steps").len(), 1);
@@ -311,7 +322,9 @@ mod tests {
             "stages_full": [4, 2, 2, 0, 0, 1, 1, 3, 3, 3], "breath_rate": 14.5, "spo2_mean": 97.0, "skin_temp": 34.9
         });
         let v = run(&Timeline::new(), &[], &json!({ "nights": [night.clone()] }), 0);
-        assert_eq!(v["groups"].as_array().unwrap().len(), 1);
+        let day = T0 / 86_400;
+        assert_eq!(v["groups"], json!([format!("sleep.{day}.0"), format!("sleep.{day}")]), "and any old copy is cleared");
+        assert_eq!(v["remove"], json!([format!("resp.{day}.0"), format!("spo2.{day}.0")]));
         assert_eq!(of(&v, "sleep_awake").len(), 1);
         assert_eq!(of(&v, "sleep_core")[0]["end"], T0 + 90);
         assert_eq!(of(&v, "sleep_deep")[0]["start"], T0 + 150);

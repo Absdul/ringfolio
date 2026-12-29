@@ -37,6 +37,23 @@ final class PulseAndSleepTests: XCTestCase {
         XCTAssertTrue(Sleep.breakdown([0, 0], inBedS: 60).isEmpty)
     }
 
+    func testANapIsShownBesideTheNightAndExplained() throws {
+        var main = NightRow(ymd: "2026-10-10", start: "23:30", end: "06:30", in_bed_h: 7)
+        main.start_ds = 1; main.wake_ymd = "2026-10-10"
+        var nap = NightRow(ymd: "2026-10-10", start: "14:05", end: "15:10", in_bed_h: 1.1)
+        nap.start_ds = 2; nap.wake_ymd = "2026-10-10"; nap.start_unix = 0; nap.end_unix = 3900
+        let s = Summary(nights: [nap, main])
+        XCTAssertEqual(s.night(forDay: "2026-10-10")?.start, "23:30")
+        XCTAssertEqual(s.otherSleeps(forDay: "2026-10-10").map(\.start), ["14:05"])
+        XCTAssertEqual(Sleep.napLine(nap), "14:05 → 15:10 · 1h 5m")
+        XCTAssertTrue(s.otherSleeps(forDay: "2026-10-09").isEmpty)
+
+        let json = #"{"nights":[],"sleep_evidence":{"declared":[[1,2,3]],"asleep":[[1,2]]}}"#
+        let e = try XCTUnwrap(JSONDecoder().decode(Summary.self, from: Data(json.utf8)).sleepEvidence)
+        XCTAssertEqual(e.declared, [[1, 2, 3]])
+        XCTAssertTrue(DayExport.evidence(e, day: "2026-10-10").declared.isEmpty, "other days are left out")
+    }
+
     func testOnlyRealWakeUpsAreCountedAndTheyMatchTheSummary() throws {
         let w = Sleep.wakeUps(night, inBedS: 6000)
         XCTAssertEqual(w, [.init(fraction: 0.4, minutes: 2)], "not falling asleep, half a minute, or the final waking")

@@ -1537,6 +1537,38 @@ fn asleep_span(sleep_state: &[(i64, i64)], from_ds: i64, to_ds: i64) -> Option<(
     (last > first).then(|| (window[first].0, window[last].0))
 }
 
+/// What the ring itself said about sleep, before this crate interprets it: every bedtime it
+/// declared and every stretch it called asleep, in Unix seconds. It explains a missing nap:
+/// either the ring never noticed it, or it did and the rules above left it out.
+fn sleep_evidence(
+    declared: &[BedPeriod],
+    state: &[(i64, i64)],
+    unix_s_at: impl Fn(i64, i64) -> f64,
+) -> Value {
+    let mut beds: Vec<[i64; 3]> = declared
+        .iter()
+        .map(|b| {
+            let at = |ds| unix_s_at(ds, b.captured_unix) as i64;
+            [at(b.start_ds), at(b.end_ds), b.captured_unix]
+        })
+        .collect();
+    beds.sort_unstable();
+    let mut state = state.to_vec();
+    state.sort_unstable();
+    let mut asleep: Vec<[i64; 2]> = Vec::new();
+    let mut continues = false;
+    for (at, s) in state {
+        if s == 1 {
+            match asleep.last_mut() {
+                Some(run) if continues && at - run[1] <= 600 => run[1] = at,
+                _ => asleep.push([at, at]),
+            }
+        }
+        continues = s == 1;
+    }
+    json!({ "declared": beds, "asleep": asleep })
+}
+
 fn normalize_bed_periods(
     mut periods: Vec<BedPeriod>,
     sleep_support: &[(i64, i64)],
@@ -1570,11 +1602,11 @@ fn normalize_bed_periods(
                 - unix_s_at(previous.end_ds, previous.captured_unix);
             let same_epoch =
                 (wall_gap_s - raw_gap_ds as f64 / 10.0).abs() <= EPOCH_ALIGNMENT_SLACK_S;
+            // Any overlap is the same sleep, however long: the ring repeats a night at each
+            // sync, with a slightly different start and a later end.
             if same_epoch
                 && raw_gap_ds <= MAX_BED_BREAK_DS
                 && wall_gap_s <= MAX_BED_BREAK_DS as f64 / 10.0
-                && raw_gap_ds >= -MAX_SLEEP_SIGNAL_EXTENSION_DS
-                && wall_gap_s >= -(MAX_SLEEP_SIGNAL_EXTENSION_DS as f64 / 10.0)
                 && !awake_throughout(previous.end_ds, period.start_ds)
             {
                 previous.end_ds = previous.end_ds.max(period.end_ds);
@@ -2279,6 +2311,7 @@ pub fn build_summary(
     let mut ring_hypnogram_pages: Vec<(i64, i64, i64, Vec<i64>)> = Vec::new();
     // (ds, sleep_state) straight from the ring: its own asleep/awake call per window.
     let mut ring_sleep_state: Vec<(i64, i64)> = Vec::new();
+    let mut ring_state_unix: Vec<(i64, i64)> = Vec::new();
     let mut pulse_support: Vec<(i64, i64, usize)> = Vec::new();
     let mut latest_hr: Option<(f64, f64)> = None; // (wall-clock unix, bpm)
     let mut present_recent = std::collections::HashSet::new();
@@ -2357,6 +2390,7 @@ pub fn build_summary(
             if let Ok(v) = serde_json::from_str::<Value>(jstr) {
                 if let Some(state) = v["sleep_state"].as_i64() {
                     ring_sleep_state.push((*ds, state));
+                    ring_state_unix.push((unix_s_at(*ds, *cu) as i64, state));
                 }
             }
         }
@@ -2388,6 +2422,7 @@ pub fn build_summary(
         }
     }
     let ring_sleeps = ring_sleep_runs(&ring_hypnogram_pages);
+    let sleep_evidence = sleep_evidence(&raw_beds, &ring_state_unix, unix_s_at);
     raw_beds.extend(beds_from_sleep_signal(
         &raw_beds,
         &ring_sleeps,
@@ -3317,6 +3352,7 @@ pub fn build_summary(
         "device": device,
         "profile": demo.to_json(),
         "nights": nights_json,
+        "sleep_evidence": sleep_evidence,
         "sleep_debt": sleep_debt,
         // Model-free Symptom Radar: the same four biomarkers the torch illness model
         // eats, judged against the wearer's own baseline. Same JSON shape as
@@ -3694,6 +3730,70 @@ mod tests {
         ];
         let got = normalize_bed_periods(periods, &[], &[], &[], |ds, _| ds as f64 / 10.0);
         assert_eq!(got, vec![bed(0, 7 * 3600 * 10)]);
+    }
+
+    #[test]
+    fn a_night_the_ring_declares_again_at_each_sync_stays_one_night() {
+        // A sync during the night makes the ring close its bedtime early; later records
+        // repeat the night with a slightly different start and a later end.
+        let minute = 60 * 10;
+        let revised = |start: i64, end: i64, captured_unix: i64| BedPeriod {
+            captured_unix,
+            ..bed(start * minute, end * minute)
+        };
+        let periods = vec![revised(0, 332, 9), revised(1, 166, 3), revised(2, 330, 7)];
+        let got = normalize_bed_periods(periods, &[], &[], &[], |ds, _| ds as f64 / 10.0);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!((got[0].start_ds, got[0].end_ds), (0, 332 * minute));
+        assert_eq!(got[0].raw_end_ds, 332 * minute);
+        assert_eq!(got[0].captured_unix, 9);
+    }
+
+    /// Seen on a Ring 5: a sync in the night made the ring close its bedtime early, and
+    /// everything recorded afterwards went to a second copy of the same night.
+    #[test]
+    fn signals_after_a_sync_during_the_night_stay_on_the_night() {
+        let dir = std::env::temp_dir().join(format!("ringfolio-resync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("oura.db");
+        drop(Store::open(&db).unwrap());
+        let t0 = 1_780_000_000i64;
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let push = |tag: i64, name: &str, ds: i64, v: Value, captured: i64| {
+            conn.execute(
+                "INSERT INTO events (serial, tag, name, ring_timestamp, body, decoded_json, captured_unix)
+                 VALUES ('S1', ?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![tag, name, ds, (ds as u32).to_le_bytes().to_vec(), v.to_string(), captured],
+            )
+            .unwrap();
+        };
+        let minute = 600;
+        let (early, late) = (t0 + 170 * 60, t0 + 340 * 60);
+        push(0x42, "time_sync", 0, json!({ "unix_time": t0 }), early);
+        for m in (0..=330).step_by(5) {
+            let captured = if m <= 166 { early } else { late };
+            push(0x75, "sleep_temp_event", m * minute + 1, json!({ "temps_c": [35.0] }), captured);
+        }
+        let bedtime = |s: i64, e: i64| json!({ "bedtime_start_ds": s * minute, "bedtime_end_ds": e * minute });
+        push(0x76, "bedtime_period", 166 * minute, bedtime(1, 166), early);
+        push(0x76, "bedtime_period", 332 * minute, bedtime(0, 332), late);
+        drop(conn);
+        let s = build_summary(&db, 0.0, &NoModelRunner).unwrap();
+        let nights = s["nights"].as_array().unwrap();
+        assert_eq!(nights.len(), 1, "{nights:?}");
+        let temp = nights[0]["series_t"]["temp"].as_array().unwrap();
+        assert!(temp[0][0].as_f64().unwrap() <= (t0 + 600) as f64);
+        assert!(temp.last().unwrap()[0].as_f64().unwrap() >= (t0 + 320 * 60) as f64, "{temp:?}");
+        assert_eq!(s["sleep_evidence"]["declared"].as_array().unwrap().len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sleep_evidence_keeps_short_sleeps_and_splits_them_at_waking() {
+        let state = [(0, 1), (60, 1), (120, 0), (180, 1), (240, 1), (5000, 1)];
+        let v = sleep_evidence(&[bed(0, 6000)], &state, |ds, _| ds as f64 / 10.0);
+        assert_eq!(v, json!({ "declared": [[0, 600, 1]], "asleep": [[0, 60], [180, 240], [5000, 5000]] }));
     }
 
     #[test]
@@ -4419,7 +4519,8 @@ mod tests {
         assert_eq!(s["scores"]["activity"]["status"], "ready");
         assert_eq!(s["scores"]["readiness"]["score"], Value::Null);
         let steps: f64 = s["activity_daily"].as_object().unwrap().values().filter_map(|d| d["steps"].as_f64()).sum();
-        assert!((3200.0..=3400.0).contains(&steps), "only the walk has steps: {steps}");
+        // One 30-second gait record a minute is half a minute of walking.
+        assert!((1600.0..=1700.0).contains(&steps), "only the walk has steps: {steps}");
 
         let first = health_export(&db, 0, 0, &BundledRunner).unwrap();
         assert_eq!(first, health_export(&db, 0, 0, &BundledRunner).unwrap(), "exporting twice must match");
